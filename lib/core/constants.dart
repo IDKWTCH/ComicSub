@@ -50,7 +50,7 @@ class AppConstants {
 
   // Gemini API (strictly HTTPS, text-only payload)
   static const String geminiApiHost = 'generativelanguage.googleapis.com';
-  static const String defaultGeminiModel = 'gemini-2.5-flash';
+  static const String defaultGeminiModel = 'gemini-3.5-flash-lite';
   static const int geminiMaxCharsPerBatch = 18000;
   static const int geminiMaxBubblesPerBatch = 120;
   static const Duration geminiTimeout = Duration(seconds: 60);

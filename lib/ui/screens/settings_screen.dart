@@ -256,10 +256,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 8,
+                  runSpacing: 8,
                   children: [
                     for (final model in const [
                       AppConstants.defaultGeminiModel,
-                      'gemini-2.5-pro',
+                      'gemini-3.8-flash',
+                      'gemini-4-hydrogen',
                     ])
                       ChoiceChip(
                         label: Text(model, textDirection: TextDirection.ltr),
