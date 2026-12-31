@@ -95,7 +95,8 @@ Drop a quantized `YOLOv8n` / `YOLOv11n` model trained for comic/manga speech bub
 
 Without an `.onnx` model, ComicSub automatically uses its deterministic classical-CV connected-component fallback detector.
 
-> **Tip (Google Colab):** You can use a free Google Colab T4 GPU to fine-tune `YOLOv8n` / `YOLOv11n` on a comic/manga bubble dataset (e.g., Manga109 / Roboflow comic-bubble datasets), export to ONNX (`opset=12`, `imgsz=640`, `simplify=True`, FP16/INT8 quantized ~5–12 MB), and load `bubble_detector.onnx` directly into ComicSub!
+> **1-Click Google Colab Export:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IDKWTCH/ComicSub/blob/main/tools/export_bubble_detector_colab.ipynb)
+> Opens [`tools/export_bubble_detector_colab.ipynb`](tools/export_bubble_detector_colab.ipynb), exports `ogkalu/comic-speech-bubble-detector-yolov8m` (Apache-2.0, trained on ~8k Manga/Webtoon/Manhua/Western pages) to `bubble_detector.onnx` (`1×3×640×640`, `opset=12`), verifies it with ONNX Runtime, and downloads it automatically.
 
 ### 3. Gemini API Key (In-App)
 1. Open ComicSub → **تنظیمات (Settings)**.
