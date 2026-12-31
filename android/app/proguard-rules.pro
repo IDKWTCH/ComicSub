@@ -8,6 +8,11 @@
 -keep class io.flutter.** { *; }
 -keep class dev.comicsub.comicsub.** { *; }
 
+# Flutter Play Core optional deferred components (unused in ComicSub)
+-dontwarn com.google.android.play.core.splitcompat.**
+-dontwarn com.google.android.play.core.splitinstall.**
+-dontwarn com.google.android.play.core.tasks.**
+
 # ONNX Runtime Android JNI classes
 -keep class ai.onnxruntime.** { *; }
 -dontwarn ai.onnxruntime.**
