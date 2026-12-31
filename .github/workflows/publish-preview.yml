@@ -1,0 +1,61 @@
+name: Publish APK to GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Successful Build & Verify ComicSub workflow run ID'
+        required: true
+        type: string
+      tag:
+        description: 'Release tag to publish/update'
+        required: false
+        default: 'v1.0.0-preview'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Upload APK to Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download APK artifact and upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # Pick signed release artifact if present, otherwise preview debug artifact
+          if gh run download "$RUN_ID" -R "$REPO" -n "ComicSub-release-signed-arm64-v8a" -D "$WORK" 2>/dev/null; then
+            PRERELEASE_FLAG=""
+            TITLE="ComicSub $TAG (Signed Release, arm64-v8a)"
+            NOTES="Signed release APK built by GitHub Actions run #$RUN_ID."
+          else
+            gh run download "$RUN_ID" -R "$REPO" -n "ComicSub-preview-debug-arm64-v8a" -D "$WORK"
+            PRERELEASE_FLAG="--prerelease"
+            TITLE="ComicSub $TAG (Preview Debug, arm64-v8a)"
+            NOTES="Preview debug APK built by GitHub Actions run #$RUN_ID (includes default gemini-3.5-flash-lite and natural anti-robotic Persian prompt). Release signing secrets are not yet configured, so this is an explicitly labeled preview debug build."
+          fi
+
+          ls -lh "$WORK"
+
+          if ! gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$REPO" $PRERELEASE_FLAG --title "$TITLE" --notes "$NOTES"
+          else
+            gh release edit "$TAG" -R "$REPO" --title "$TITLE" --notes "$NOTES"
+          fi
+
+          gh release upload "$TAG" -R "$REPO" --clobber "$WORK"/*.apk "$WORK"/*.sha256
+          gh release view "$TAG" -R "$REPO" --json url,assets --jq '{url, assets: [.assets[] | {name, size, url}]}'
