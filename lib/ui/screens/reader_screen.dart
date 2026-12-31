@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:isolate';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
+import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/security/secure_storage.dart';
@@ -13,10 +16,31 @@ import '../../services/sidecar_repository.dart';
 import '../widgets/bubble_edit_sheet.dart';
 import '../widgets/bubble_overlay.dart';
 
-/// Full-featured comic reader supporting:
-/// - Vertical scroll (webtoons/manhwa)
-/// - Horizontal paging LTR (Western) & RTL (manga)
-/// - Pinch-to-zoom & double-tap zoom
+/// Prepared display representation for one comic page (or stitched manhwa strip).
+class _DisplayPage {
+  const _DisplayPage({
+    required this.rawBytes,
+    required this.width,
+    required this.height,
+    required this.slices,
+  });
+
+  final Uint8List rawBytes;
+  final int width;
+  final int height;
+  /// When a stitched strip is taller than GPU texture comfort limits,
+  /// [slices] holds crisp seamless vertical strips with exact heights.
+  final List<({Uint8List bytes, int height})> slices;
+
+  double get aspectRatio => width / (height <= 0 ? 1 : height);
+  bool get isTallStrip => height / (width <= 0 ? 1 : width) > 1.85;
+}
+
+/// Full-featured comic & manhwa reader supporting:
+/// - Vertical scroll (webtoons/manhwa, including 10-page stitched strips)
+/// - Horizontal paging LTR (Western) & RTL (manga) with 3-zone tap navigation
+/// - Smooth pinch-to-zoom & focal-point animated double-tap zoom
+/// - Exact AspectRatio-locked normalized bubble overlays (zero zoom drift)
 /// - Automatic last-page persistence into `.comicsub.json`
 /// - 1-tap Original / Persian toggle
 /// - On-device page/chapter detection & OCR
@@ -48,7 +72,8 @@ class ReaderScreen extends StatefulWidget {
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
 
-class _ReaderScreenState extends State<ReaderScreen> {
+class _ReaderScreenState extends State<ReaderScreen>
+    with SingleTickerProviderStateMixin {
   List<String> _pageIds = const [];
   ComicSidecar? _sidecar;
   late ReadingMode _readingMode;
@@ -62,27 +87,52 @@ class _ReaderScreenState extends State<ReaderScreen> {
   bool _eraserMode = false;
   bool _showControls = true;
   bool _isProcessing = false;
+  bool _isZoomed = false;
   String _statusText = '';
+  bool _tallStripHintShown = false;
 
-  final Map<int, Uint8List> _loadedImages = {};
+  final Map<int, _DisplayPage> _displayPages = {};
+  final Set<int> _loadingPages = {};
   PageController? _pageController;
   final ScrollController _verticalController = ScrollController();
   final TransformationController _zoomController = TransformationController();
+  late final AnimationController _zoomAnimController;
+  Animation<Matrix4>? _zoomAnimation;
+  Offset _lastDoubleTapLocal = Offset.zero;
 
   @override
   void initState() {
     super.initState();
     _readingMode = widget.item.readingMode;
+    _zoomAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        final anim = _zoomAnimation;
+        if (anim != null) {
+          _zoomController.value = anim.value;
+        }
+      });
+    _zoomController.addListener(_onZoomChanged);
     _initReader();
   }
 
   @override
   void dispose() {
+    _zoomController.removeListener(_onZoomChanged);
+    _zoomAnimController.dispose();
     _pageController?.dispose();
     _verticalController.dispose();
     _zoomController.dispose();
     widget.pipeline.clearCache();
     super.dispose();
+  }
+
+  void _onZoomChanged() {
+    final zoomedNow = _zoomController.value.getMaxScaleOnAxis() > 1.03;
+    if (zoomedNow != _isZoomed && mounted) {
+      setState(() => _isZoomed = zoomedNow);
+    }
   }
 
   Future<void> _initReader() async {
@@ -133,8 +183,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   Future<Uint8List?> _ensurePageBytes(int index) async {
     if (index < 0 || index >= _pageIds.length) return null;
-    final cached = _loadedImages[index];
-    if (cached != null) return cached;
+    final cached = _displayPages[index];
+    if (cached != null) return cached.rawBytes;
+    if (_loadingPages.contains(index)) return null;
+    _loadingPages.add(index);
 
     try {
       final bytes = await widget.pipeline.getPageBytes(
@@ -144,31 +196,123 @@ class _ReaderScreenState extends State<ReaderScreen> {
         pageIndex: index,
         lookahead: widget.settings.lookaheadPages,
       );
+
+      final prepared = await _prepareDisplayPage(bytes);
       if (mounted) {
         setState(() {
-          _loadedImages[index] = bytes;
-          // Keep memory bounded on large comics.
-          if (_loadedImages.length > 10) {
-            final keysToRemove = _loadedImages.keys
-                .where((k) => (k - _currentPage).abs() > 4)
+          _displayPages[index] = prepared;
+          // Keep memory bounded while holding nearby pages crisp.
+          if (_displayPages.length > 8) {
+            final keysToRemove = _displayPages.keys
+                .where((k) => (k - _currentPage).abs() > 3)
                 .toList();
             for (final k in keysToRemove) {
-              _loadedImages.remove(k);
+              _displayPages.remove(k);
             }
           }
         });
+
+        // Helpful one-time hint when a stitched tall manhwa strip is opened in paging mode.
+        if (prepared.isTallStrip &&
+            _readingMode.isHorizontal &&
+            !_tallStripHintShown) {
+          _tallStripHintShown = true;
+          _showSnack(
+            'این صفحه بسیار بلند است (چند صفحه به‌هم‌چسبیده). برای خواندن روان‌تر می‌توانید حالت «عمودی» را بزنید.',
+          );
+        }
       }
       return bytes;
     } catch (_) {
       return null;
+    } finally {
+      _loadingPages.remove(index);
     }
+  }
+
+  Future<_DisplayPage> _prepareDisplayPage(Uint8List rawBytes) async {
+    // Fast native header/codec probe first (zero Dart re-encoding for normal pages).
+    int width = 0;
+    int height = 0;
+    try {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(rawBytes);
+      final descriptor = await ui.ImageDescriptor.encoded(buffer);
+      width = descriptor.width;
+      height = descriptor.height;
+      descriptor.dispose();
+      buffer.dispose();
+    } catch (_) {
+      // Fallback to Dart image decoder below.
+    }
+
+    // Normal pages: render original bytes untouched for maximum crispness!
+    if (width > 0 && height > 0 && height <= 3600) {
+      return _DisplayPage(
+        rawBytes: rawBytes,
+        width: width,
+        height: height,
+        slices: [(bytes: rawBytes, height: height)],
+      );
+    }
+
+    // Extra-tall stitched manhwa strips (>3600px): slice seamlessly inside a
+    // background Isolate so Android's GPU texture limits never blur or drop frames.
+    return Isolate.run(() {
+      final decoded = img.decodeImage(rawBytes);
+      if (decoded == null) {
+        final safeH = height > 0 ? height : 1500;
+        return _DisplayPage(
+          rawBytes: rawBytes,
+          width: width > 0 ? width : 1000,
+          height: safeH,
+          slices: [(bytes: rawBytes, height: safeH)],
+        );
+      }
+
+      if (decoded.height <= 3600) {
+        return _DisplayPage(
+          rawBytes: rawBytes,
+          width: decoded.width,
+          height: decoded.height,
+          slices: [(bytes: rawBytes, height: decoded.height)],
+        );
+      }
+
+      const maxSliceHeight = 2000;
+      final slices = <({Uint8List bytes, int height})>[];
+      var y = 0;
+      while (y < decoded.height) {
+        final sliceH = (y + maxSliceHeight <= decoded.height)
+            ? maxSliceHeight
+            : (decoded.height - y);
+        final crop = img.copyCrop(
+          decoded,
+          x: 0,
+          y: y,
+          width: decoded.width,
+          height: sliceH,
+        );
+        slices.add((
+          bytes: Uint8List.fromList(img.encodeJpg(crop, quality: 92)),
+          height: sliceH,
+        ));
+        y += sliceH;
+      }
+
+      return _DisplayPage(
+        rawBytes: rawBytes,
+        width: decoded.width,
+        height: decoded.height,
+        slices: slices,
+      );
+    });
   }
 
   Future<void> _onPageChanged(int index) async {
     if (index == _currentPage) return;
     setState(() => _currentPage = index);
     unawaited(_ensurePageBytes(index));
-    _zoomController.value = Matrix4.identity();
+    _animateZoomTo(Matrix4.identity());
     await _persistProgress();
   }
 
@@ -416,13 +560,55 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _showSnack('حالت مطالعه: ${next.labelFa}');
   }
 
+  void _animateZoomTo(Matrix4 target) {
+    _zoomAnimation = Matrix4Tween(
+      begin: _zoomController.value,
+      end: target,
+    ).animate(
+      CurvedAnimation(parent: _zoomAnimController, curve: Curves.easeOutCubic),
+    );
+    _zoomAnimController.forward(from: 0);
+  }
+
   void _handleDoubleTapZoom() {
-    final matrix = _zoomController.value;
-    if (matrix.getMaxScaleOnAxis() > 1.2) {
-      _zoomController.value = Matrix4.identity();
-    } else {
-      _zoomController.value = Matrix4.diagonal3Values(2.1, 2.1, 1.0);
+    if (_zoomController.value.getMaxScaleOnAxis() > 1.2) {
+      _animateZoomTo(Matrix4.identity());
+      return;
     }
+    const scale = 2.5;
+    final pos = _lastDoubleTapLocal;
+    final dx = -pos.dx * (scale - 1.0);
+    final dy = -pos.dy * (scale - 1.0);
+    final target = Matrix4.identity()
+      ..translateByDouble(dx, dy, 0.0, 1.0)
+      ..scaleByDouble(scale, scale, 1.0, 1.0);
+    _animateZoomTo(target);
+  }
+
+  void _handlePageTap(TapUpDetails details, double viewportWidth) {
+    if (_eraserMode) return;
+    if (!_readingMode.isHorizontal || _isZoomed || viewportWidth <= 0) {
+      setState(() => _showControls = !_showControls);
+      return;
+    }
+    final xRatio = details.localPosition.dx / viewportWidth;
+    if (xRatio < 0.25) {
+      _stepPage(_readingMode.isRtl ? 1 : -1);
+    } else if (xRatio > 0.75) {
+      _stepPage(_readingMode.isRtl ? -1 : 1);
+    } else {
+      setState(() => _showControls = !_showControls);
+    }
+  }
+
+  void _stepPage(int delta) {
+    final target = (_currentPage + delta).clamp(0, _pageIds.length - 1);
+    if (target == _currentPage) return;
+    _pageController?.animateToPage(
+      target,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   void _showSnack(String message) {
@@ -527,51 +713,94 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 
   Widget _buildVerticalReader(AppThemePreset preset) {
-    return InteractiveViewer(
-      transformationController: _zoomController,
-      minScale: 1.0,
-      maxScale: 4.0,
-      panEnabled: !_eraserMode,
-      scaleEnabled: !_eraserMode,
-      child: ListView.builder(
-        controller: _verticalController,
-        itemCount: _pageIds.length,
-        itemBuilder: (context, index) {
-          unawaited(_ensurePageBytes(index));
-          return _buildPageCanvas(index, preset);
-        },
-      ),
-    );
-  }
-
-  Widget _buildHorizontalReader(AppThemePreset preset) {
-    return PageView.builder(
-      controller: _pageController,
-      reverse: _readingMode == ReadingMode.horizontalRtl,
-      physics: _eraserMode
-          ? const NeverScrollableScrollPhysics()
-          : const PageScrollPhysics(),
-      itemCount: _pageIds.length,
-      onPageChanged: _onPageChanged,
-      itemBuilder: (context, index) {
-        unawaited(_ensurePageBytes(index));
+    return LayoutBuilder(
+      builder: (context, constraints) {
         return InteractiveViewer(
           transformationController: _zoomController,
           minScale: 1.0,
-          maxScale: 4.0,
-          panEnabled: !_eraserMode,
+          maxScale: 4.5,
+          // Keep 1-finger vertical scrolling native when at 1.0x zoom;
+          // enable free 2D panning only after pinching or double-tapping in.
+          panEnabled: !_eraserMode && _isZoomed,
           scaleEnabled: !_eraserMode,
-          child: Center(child: _buildPageCanvas(index, preset)),
+          child: ListView.builder(
+            controller: _verticalController,
+            physics: (_eraserMode || _isZoomed)
+                ? const NeverScrollableScrollPhysics()
+                : const ClampingScrollPhysics(),
+            itemCount: _pageIds.length,
+            itemBuilder: (context, index) {
+              unawaited(_ensurePageBytes(index));
+              return _buildPageCanvas(
+                index,
+                preset,
+                viewportWidth: constraints.maxWidth,
+                fitWidth: true,
+              );
+            },
+          ),
         );
       },
     );
   }
 
-  Widget _buildPageCanvas(int index, AppThemePreset preset) {
-    final bytes = _loadedImages[index];
+  Widget _buildHorizontalReader(AppThemePreset preset) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return PageView.builder(
+          controller: _pageController,
+          reverse: _readingMode == ReadingMode.horizontalRtl,
+          // Never fight panning while zoomed in or erasing.
+          physics: (_eraserMode || _isZoomed)
+              ? const NeverScrollableScrollPhysics()
+              : const PageScrollPhysics(),
+          itemCount: _pageIds.length,
+          onPageChanged: _onPageChanged,
+          itemBuilder: (context, index) {
+            unawaited(_ensurePageBytes(index));
+            final display = _displayPages[index];
+            final isTall = display?.isTallStrip ?? false;
+
+            final pageContent = _buildPageCanvas(
+              index,
+              preset,
+              viewportWidth: constraints.maxWidth,
+              fitWidth: isTall,
+            );
+
+            return InteractiveViewer(
+              transformationController: _zoomController,
+              minScale: 1.0,
+              maxScale: 4.5,
+              panEnabled: !_eraserMode && _isZoomed,
+              scaleEnabled: !_eraserMode,
+              child: isTall
+                  // Tall stitched manhwa page: scroll vertically at crisp full width
+                  // instead of shrinking to an unreadable vertical sliver!
+                  ? SingleChildScrollView(
+                      physics: (_eraserMode || _isZoomed)
+                          ? const NeverScrollableScrollPhysics()
+                          : const ClampingScrollPhysics(),
+                      child: pageContent,
+                    )
+                  : Center(child: pageContent),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildPageCanvas(
+    int index,
+    AppThemePreset preset, {
+    required double viewportWidth,
+    required bool fitWidth,
+  }) {
+    final display = _displayPages[index];
     final pageData = _sidecar?.pages[index];
 
-    if (bytes == null) {
+    if (display == null) {
       return SizedBox(
         height: 420,
         child: Center(
@@ -580,19 +809,37 @@ class _ReaderScreenState extends State<ReaderScreen> {
       );
     }
 
-    return GestureDetector(
-      onTap: _eraserMode
-          ? null
-          : () => setState(() => _showControls = !_showControls),
-      onDoubleTap: _eraserMode ? null : _handleDoubleTapZoom,
+    // Wrap BOTH image(s) and BubbleOverlay inside an exact AspectRatio box
+    // matching natural image dimensions so normalized [0..1] bubble rects
+    // NEVER drift regardless of zoom, letterboxing, DPI, or strip slicing!
+    final imageStack = AspectRatio(
+      aspectRatio: display.aspectRatio,
       child: Stack(
-        alignment: Alignment.center,
+        fit: StackFit.expand,
         children: [
-          Image.memory(
-            bytes,
-            fit: BoxFit.contain,
-            gaplessPlayback: true,
-          ),
+          if (display.slices.length == 1)
+            Image.memory(
+              display.slices.first.bytes,
+              fit: BoxFit.fill,
+              filterQuality: FilterQuality.high,
+              gaplessPlayback: true,
+            )
+          else
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final slice in display.slices)
+                  Expanded(
+                    flex: slice.height,
+                    child: Image.memory(
+                      slice.bytes,
+                      fit: BoxFit.fill,
+                      filterQuality: FilterQuality.high,
+                      gaplessPlayback: true,
+                    ),
+                  ),
+              ],
+            ),
           Positioned.fill(
             child: BubbleOverlay(
               pageData: pageData,
@@ -605,6 +852,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
           ),
         ],
       ),
+    );
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapUp: (details) => _handlePageTap(details, viewportWidth),
+      onDoubleTapDown: (details) => _lastDoubleTapLocal = details.localPosition,
+      onDoubleTap: _eraserMode ? null : _handleDoubleTapZoom,
+      child: fitWidth ? SizedBox(width: viewportWidth, child: imageStack) : imageStack,
     );
   }
 

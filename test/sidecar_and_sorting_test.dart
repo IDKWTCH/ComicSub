@@ -166,5 +166,47 @@ void main() {
       expect(kept.first.confidence, equals(0.92));
       expect(kept.last.type, equals(BubbleType.narrationBox));
     });
+
+    test('NMS containment suppresses nested duplicate box inside larger bubble', () {
+      const candidates = [
+        DetectionCandidate(
+          rect: NormalizedRect(left: 0.10, top: 0.10, width: 0.40, height: 0.30),
+          type: BubbleType.speechBubble,
+          confidence: 0.90,
+        ),
+        // Small inner box almost completely inside the outer bubble (IoU < 0.45!)
+        DetectionCandidate(
+          rect: NormalizedRect(left: 0.18, top: 0.16, width: 0.14, height: 0.10),
+          type: BubbleType.speechBubble,
+          confidence: 0.65,
+        ),
+      ];
+
+      final kept = BubbleDetector.applyNms(candidates, iouThreshold: 0.45);
+      expect(kept.length, equals(1));
+      expect(kept.first.confidence, equals(0.90));
+    });
+
+    test('computeVerticalTiles splits 10-page stitched manhwa strips with overlap', () {
+      // Normal comic page -> single tile
+      final normal = BubbleDetector.computeVerticalTiles(1000, 1400);
+      expect(normal.length, equals(1));
+      expect(normal.first.topPx, equals(0));
+      expect(normal.first.heightPx, equals(1400));
+
+      // 10-page stitched manhwa strip (720 x 14000) -> multiple overlapping tiles
+      final stitched = BubbleDetector.computeVerticalTiles(720, 14000);
+      expect(stitched.length, greaterThan(10));
+      expect(stitched.first.topPx, equals(0));
+      expect(
+        stitched.last.topPx + stitched.last.heightPx,
+        equals(14000),
+      );
+      // Verify consecutive tiles overlap so split bubbles are never lost.
+      for (var i = 0; i < stitched.length - 1; i++) {
+        final currEnd = stitched[i].topPx + stitched[i].heightPx;
+        expect(currEnd, greaterThan(stitched[i + 1].topPx));
+      }
+    });
   });
 }

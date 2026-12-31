@@ -82,33 +82,43 @@ class OcrService {
       height: math.max(1, y1 - y0),
     );
 
-    if (crop.height < AppConstants.ocrTargetMinHeightPx) {
+    final targetMinHeight = math.max(AppConstants.ocrTargetMinHeightPx, 180);
+    if (crop.height < targetMinHeight) {
       final targetScale = math.max(
         AppConstants.ocrUpscaleFactor,
-        AppConstants.ocrTargetMinHeightPx / math.max(1, crop.height),
-      ).clamp(1.5, 3.0);
+        targetMinHeight / math.max(1, crop.height),
+      ).clamp(1.5, 3.5);
       crop = img.copyResize(
         crop,
-        width: (crop.width * targetScale).round().clamp(1, 1400),
-        height: (crop.height * targetScale).round().clamp(1, 1400),
+        width: (crop.width * targetScale).round().clamp(1, 1600),
+        height: (crop.height * targetScale).round().clamp(1, 1600),
         interpolation: img.Interpolation.cubic,
       );
     }
 
-    // Grayscale + mild contrast boost + light unsharp mask for stylized comic fonts.
+    // Grayscale + mild contrast boost + light sharpening for stylized comic fonts.
     crop = img.grayscale(crop);
-    crop = img.adjustColor(crop, contrast: 1.28, brightness: 1.04);
+    crop = img.adjustColor(crop, contrast: 1.22, brightness: 1.03);
     crop = img.convolution(
       crop,
       filter: [
-        0, -0.5, 0,
-        -0.5, 3.0, -0.5,
-        0, -0.5, 0,
+        0, -0.35, 0,
+        -0.35, 2.4, -0.35,
+        0, -0.35, 0,
       ],
       div: 1,
     );
 
-    return Uint8List.fromList(img.encodePng(crop));
+    // Add quiet white margin around crop — ML Kit recognizes edge words far better.
+    const margin = 14;
+    final padded = img.Image(
+      width: crop.width + margin * 2,
+      height: crop.height + margin * 2,
+    );
+    img.fill(padded, color: img.ColorRgb8(255, 255, 255));
+    img.compositeImage(padded, crop, dstX: margin, dstY: margin);
+
+    return Uint8List.fromList(img.encodePng(padded));
   }
 
   /// Cleans common comic OCR artifacts:

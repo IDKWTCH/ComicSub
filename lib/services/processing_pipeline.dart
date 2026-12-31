@@ -89,11 +89,15 @@ class ProcessingPipeline {
       );
     }
 
-    // Decode & downsample inside a background Isolate so UI never drops frames.
+    // Decode at crisp full width (never crush tall stitched manhwa strips!).
     final decoded = await Isolate.run(() {
       final raw = img.decodeImage(pageBytes);
       if (raw == null) return null;
-      return BubbleDetector.downsampleForInference(raw);
+      return BubbleDetector.downsampleForManhwaOcr(
+        raw,
+        maxWidth: 1280,
+        maxSinglePageHeight: 2200,
+      );
     });
 
     if (decoded == null) {

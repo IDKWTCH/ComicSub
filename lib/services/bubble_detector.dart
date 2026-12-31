@@ -1,5 +1,6 @@
 import 'dart:collection';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -23,18 +24,34 @@ class DetectionCandidate {
   final double confidence;
 }
 
+/// Vertical slice window used when running bubble detection on tall stitched
+/// webtoon/manhwa strips so every panel reaches YOLOv8m at full crisp width.
+class VerticalTile {
+  const VerticalTile({required this.topPx, required this.heightPx});
+  final int topPx;
+  final int heightPx;
+}
+
 /// High-accuracy on-device comic speech-bubble & narration-box detector.
 ///
 /// Primary engine: Native Android **ONNX Runtime** (`dev.comicsub/detector`)
-/// running quantized YOLOv8n / YOLOv11n with NNAPI/CPU acceleration.
-/// Fallback engine: Deterministic pure-Dart **classical-CV connected-component**
-/// contour detector so the app works immediately even before `.onnx` weights
-/// are loaded.
+/// running YOLOv8/YOLOv11 (e.g., `ogkalu/comic-speech-bubble-detector-yolov8m`)
+/// with NNAPI/CPU acceleration.
+///
+/// **Smart Tall-Strip Tiling:** For stitched webtoon/manhwa images
+/// (`height / width > 2.2`, such as 10 pages glued vertically into one file),
+/// automatically slices the strip into overlapping full-width windows, detects
+/// on every window at crisp resolution, maps detections back to global `[0, 1]`
+/// coordinates, and merges overlaps with IoU + containment NMS.
 class BubbleDetector {
   BubbleDetector({MethodChannel? channel})
       : _channel = channel ?? const MethodChannel(AppConstants.detectorChannel);
 
   final MethodChannel _channel;
+
+  static const double _tallStripAspectThreshold = 2.2;
+  static const double _tileHeightWidthRatio = 1.45;
+  static const double _tileOverlapRatio = 0.25;
 
   /// Attempts to load a custom `.onnx` model from [modelPath] (or bundled asset).
   Future<bool> loadModel({String? modelPath}) async {
@@ -51,7 +68,7 @@ class BubbleDetector {
     }
   }
 
-  /// Reports active detector engine name (`onnx: ...` or `classical-cv-fallback`).
+  /// Reports active detector engine name (`onnx-...` or `classical-cv-fallback`).
   Future<String> getActiveBackendName() async {
     if (Platform.isAndroid) {
       try {
@@ -66,8 +83,9 @@ class BubbleDetector {
     return 'classical-cv-fallback';
   }
 
-  /// Runs bubble detection on [pageBytes], applies NMS + secondary contour
-  /// refinement + border-color sampling, and returns bubbles sorted by [readingMode].
+  /// Runs bubble detection on [pageBytes] (with automatic overlapping tiling for
+  /// tall stitched manhwa strips), applies IoU + containment NMS, extracts
+  /// interior fill colors, and returns bubbles sorted by [readingMode].
   Future<({List<ComicBubble> bubbles, String backendName})> detectBubbles({
     required Uint8List pageBytes,
     required int pageIndex,
@@ -76,58 +94,112 @@ class BubbleDetector {
     double iouThreshold = AppConstants.defaultIouThreshold,
     String customModelPath = '',
   }) async {
-    final decoded = img.decodeImage(pageBytes);
-    if (decoded == null) {
+    // Decode & cap ONLY width (never crush tall stitched strip height!).
+    final working = await Isolate.run(() {
+      final raw = img.decodeImage(pageBytes);
+      if (raw == null) return null;
+      return downsampleForManhwaOcr(raw, maxWidth: 1152);
+    });
+    if (working == null) {
       return (bubbles: const <ComicBubble>[], backendName: 'decode-error');
     }
 
-    // Downsample oversized pages for inference while preserving aspect ratio.
-    final scaled = downsampleForInference(decoded);
-
-    List<DetectionCandidate> candidates = const [];
+    final tiles = computeVerticalTiles(working.width, working.height);
+    final allCandidates = <DetectionCandidate>[];
     var backendName = 'classical-cv-fallback';
+    var onnxAvailable = Platform.isAndroid;
 
-    if (Platform.isAndroid) {
-      final onnxResult = await _tryOnnxDetect(
-        imageBytes: Uint8List.fromList(img.encodeJpg(scaled, quality: 90)),
-        confidenceThreshold: confidenceThreshold,
-        iouThreshold: iouThreshold,
-        customModelPath: customModelPath,
-      );
-      if (onnxResult != null) {
-        candidates = onnxResult.candidates;
-        backendName = onnxResult.backendName;
+    for (final tile in tiles) {
+      final tileImg = tiles.length == 1
+          ? working
+          : img.copyCrop(
+              working,
+              x: 0,
+              y: tile.topPx,
+              width: working.width,
+              height: tile.heightPx,
+            );
+
+      List<DetectionCandidate> tileCandidates = const [];
+
+      if (onnxAvailable) {
+        final tileJpg = Uint8List.fromList(img.encodeJpg(tileImg, quality: 92));
+        final onnxResult = await _tryOnnxDetect(
+          imageBytes: tileJpg,
+          confidenceThreshold: confidenceThreshold,
+          iouThreshold: iouThreshold,
+          customModelPath: customModelPath,
+        );
+        if (onnxResult != null) {
+          tileCandidates = onnxResult.candidates;
+          backendName = onnxResult.backendName;
+        } else {
+          // Model missing/unavailable: skip further channel round-trips.
+          onnxAvailable = false;
+        }
+      }
+
+      if (!onnxAvailable) {
+        tileCandidates = detectClassicalCv(
+          tileImg,
+          confidenceThreshold: confidenceThreshold,
+        );
+      }
+
+      // Map tile-local normalized coordinates back to full-strip [0.0, 1.0].
+      final fullH = working.height.toDouble();
+      for (final c in tileCandidates) {
+        final globalTop = (tile.topPx + c.rect.top * tile.heightPx) / fullH;
+        final globalHeight = (c.rect.height * tile.heightPx) / fullH;
+        // Ignore tiny sliver fragments truncated at an interior tile seam;
+        // the overlapping neighbor tile captures the full bubble cleanly.
+        final touchesTopSeam = tile.topPx > 0 && c.rect.top < 0.015;
+        final touchesBottomSeam =
+            (tile.topPx + tile.heightPx) < working.height && c.rect.bottom > 0.985;
+        if ((touchesTopSeam || touchesBottomSeam) && c.rect.height < 0.06) {
+          continue;
+        }
+        allCandidates.add(
+          DetectionCandidate(
+            rect: NormalizedRect(
+              left: c.rect.left,
+              top: globalTop,
+              width: c.rect.width,
+              height: globalHeight,
+            ).clamped(),
+            type: c.type,
+            confidence: c.confidence,
+          ),
+        );
       }
     }
 
-    if (candidates.isEmpty && backendName == 'classical-cv-fallback') {
-      candidates = detectClassicalCv(
-        scaled,
-        confidenceThreshold: confidenceThreshold,
-      );
-    }
-
-    // Apply class-aware Non-Maximum Suppression.
+    // Global IoU + containment NMS merges overlapping tile detections cleanly.
     final suppressed = applyNms(
-      candidates,
+      allCandidates,
       iouThreshold: iouThreshold,
       confidenceThreshold: confidenceThreshold,
     );
 
-    // Secondary contour refinement + smart border fill color sampling.
+    final isOnnxBackend = backendName.startsWith('onnx');
     final bubbles = <ComicBubble>[];
     for (var i = 0; i < suppressed.length; i++) {
       final c = suppressed[i];
-      final refined = refineBubbleContour(scaled, c.rect);
-      final cleanStyle = BubbleCleaner.analyzeBubbleFill(scaled, refined.rect);
+      // Preserve accurate YOLOv8m boxes instead of aggressively shrinking them;
+      // only run aggressive contour tightening on the classical-CV fallback.
+      final rect = isOnnxBackend
+          ? c.rect
+          : refineBubbleContour(working, c.rect).rect;
+      final polygon = _rectToRoundedPolygon(rect);
+      final cleanStyle = BubbleCleaner.analyzeBubbleFill(working, rect);
       bubbles.add(
         ComicBubble(
           id: 'p${pageIndex}_b$i',
           pageIndex: pageIndex,
-          rect: refined.rect,
+          rect: rect,
           type: c.type,
           confidence: c.confidence,
-          polygonMask: refined.polygon,
+          polygonMask: polygon,
           backgroundColorArgb: cleanStyle.fillColorArgb,
           textColorArgb: cleanStyle.textColorArgb,
           featherRatio: cleanStyle.featherRatio,
@@ -136,31 +208,95 @@ class BubbleDetector {
     }
 
     final sorted = ReadingOrderSorter.sortBubbles(bubbles, readingMode);
-    return (bubbles: sorted, backendName: backendName);
+    return (
+      bubbles: sorted,
+      backendName: tiles.length > 1
+          ? '$backendName · ${tiles.length} tiles'
+          : backendName,
+    );
   }
 
-  /// Downsamples an image proportionally so its longest side fits within
-  /// [maxDimension]. Never upscales small images.
-  static img.Image downsampleForInference(
+  /// Computes overlapping vertical windows for tall stitched manhwa/webtoon
+  /// strips. Normal comic pages return a single full-page tile.
+  static List<VerticalTile> computeVerticalTiles(int width, int height) {
+    if (width <= 0 || height <= 0) {
+      return const [VerticalTile(topPx: 0, heightPx: 1)];
+    }
+    final aspect = height / width;
+    if (aspect <= _tallStripAspectThreshold) {
+      return [VerticalTile(topPx: 0, heightPx: height)];
+    }
+
+    final tileH = (width * _tileHeightWidthRatio).round().clamp(320, height);
+    final stride = (tileH * (1.0 - _tileOverlapRatio)).round().clamp(160, tileH);
+
+    final tiles = <VerticalTile>[];
+    var top = 0;
+    while (top + tileH < height) {
+      tiles.add(VerticalTile(topPx: top, heightPx: tileH));
+      top += stride;
+    }
+    // Always include a bottom-aligned final tile covering the strip end.
+    final lastTop = math.max(0, height - tileH);
+    if (tiles.isEmpty || tiles.last.topPx != lastTop) {
+      tiles.add(VerticalTile(topPx: lastTop, heightPx: math.min(tileH, height)));
+    }
+    return tiles;
+  }
+
+  /// Caps width while preserving full vertical aspect ratio so stitched
+  /// webtoon/manhwa strips NEVER get crushed into blurry slivers.
+  static img.Image downsampleForManhwaOcr(
     img.Image source, {
-    int maxDimension = AppConstants.maxInferenceDimension,
+    int maxWidth = 1200,
+    int maxSinglePageHeight = 2000,
   }) {
-    final maxSide = math.max(source.width, source.height);
-    if (maxSide <= maxDimension) return source;
-    final scale = maxDimension / maxSide;
+    final isTallStrip = source.height / math.max(1, source.width) > _tallStripAspectThreshold;
+    if (isTallStrip) {
+      if (source.width <= maxWidth) return source;
+      final scale = maxWidth / source.width;
+      return img.copyResize(
+        source,
+        width: maxWidth,
+        height: (source.height * scale).round().clamp(1, 32000),
+        interpolation: img.Interpolation.linear,
+      );
+    }
+
+    // Standard single comic page: fit inside (maxWidth, maxSinglePageHeight).
+    final scaleW = source.width > maxWidth ? maxWidth / source.width : 1.0;
+    final scaleH = source.height > maxSinglePageHeight
+        ? maxSinglePageHeight / source.height
+        : 1.0;
+    final scale = math.min(scaleW, scaleH);
+    if (scale >= 1.0) return source;
     return img.copyResize(
       source,
-      width: (source.width * scale).round().clamp(1, maxDimension),
-      height: (source.height * scale).round().clamp(1, maxDimension),
+      width: (source.width * scale).round().clamp(1, maxWidth),
+      height: (source.height * scale).round().clamp(1, maxSinglePageHeight),
       interpolation: img.Interpolation.linear,
     );
   }
 
-  /// Class-agnostic/aware greedy Non-Maximum Suppression (NMS).
+  /// Legacy helper kept for compatibility with non-tiled callers.
+  static img.Image downsampleForInference(
+    img.Image source, {
+    int maxDimension = AppConstants.maxInferenceDimension,
+  }) {
+    return downsampleForManhwaOcr(
+      source,
+      maxWidth: maxDimension,
+      maxSinglePageHeight: maxDimension,
+    );
+  }
+
+  /// Greedy NMS with **IoU + containment suppression** so both overlapping
+  /// tile duplicates AND nested inner/outer boxes are cleanly deduplicated.
   static List<DetectionCandidate> applyNms(
     List<DetectionCandidate> candidates, {
     double iouThreshold = AppConstants.defaultIouThreshold,
     double confidenceThreshold = AppConstants.defaultConfidenceThreshold,
+    double containmentThreshold = 0.80,
   }) {
     final filtered = candidates
         .where((c) => c.confidence >= confidenceThreshold)
@@ -169,22 +305,40 @@ class BubbleDetector {
 
     final kept = <DetectionCandidate>[];
     for (final candidate in filtered) {
-      var overlaps = false;
+      var suppresses = false;
       for (final existing in kept) {
         if (candidate.rect.iou(existing.rect) >= iouThreshold) {
-          overlaps = true;
+          suppresses = true;
+          break;
+        }
+        // Check containment overlap (prevents giant box + duplicate inner box).
+        final contain = _containmentRatio(candidate.rect, existing.rect);
+        if (contain >= containmentThreshold) {
+          suppresses = true;
           break;
         }
       }
-      if (!overlaps) {
+      if (!suppresses) {
         kept.add(candidate);
       }
     }
     return kept;
   }
 
-  /// Secondary contour refinement on a detected ROI using bright interior
-  /// connected-component bounds so cleaning stays inside outer ink outlines.
+  static double _containmentRatio(NormalizedRect a, NormalizedRect b) {
+    final interLeft = math.max(a.left, b.left);
+    final interTop = math.max(a.top, b.top);
+    final interRight = math.min(a.right, b.right);
+    final interBottom = math.min(a.bottom, b.bottom);
+    final interW = (interRight - interLeft).clamp(0.0, 1.0);
+    final interH = (interBottom - interTop).clamp(0.0, 1.0);
+    final interArea = interW * interH;
+    final minArea = math.min(a.area, b.area);
+    if (minArea <= 0.0) return 0.0;
+    return interArea / minArea;
+  }
+
+  /// Secondary contour refinement used mainly for classical-CV fallback ROIs.
   static ({NormalizedRect rect, List<NormalizedPoint> polygon})
       refineBubbleContour(img.Image pageImage, NormalizedRect roi) {
     final w = pageImage.width;
@@ -200,7 +354,6 @@ class BubbleDetector {
       return (rect: roi, polygon: _rectToRoundedPolygon(roi));
     }
 
-    // Build luminance threshold from interior quartiles.
     final centerLum = _luminanceAt(
       pageImage,
       x0 + bw ~/ 2,
@@ -230,7 +383,6 @@ class BubbleDetector {
       return (rect: roi, polygon: _rectToRoundedPolygon(roi));
     }
 
-    // Slightly contract by ~2% so cleaning never clips dark bubble ink outlines.
     final insetX = (maxX - minX) * 0.02;
     final insetY = (maxY - minY) * 0.02;
     final refinedRect = NormalizedRect(
@@ -240,24 +392,19 @@ class BubbleDetector {
       height: ((maxY - minY) - 2 * insetY) / h,
     ).clamped();
 
-    // Only accept refinement if it stays reasonably close to the detector box.
-    final useRefined = refinedRect.area >= roi.area * 0.45 &&
-        refinedRect.iou(roi) >= 0.45;
+    final useRefined = refinedRect.area >= roi.area * 0.55 &&
+        refinedRect.iou(roi) >= 0.55;
     final finalRect = useRefined ? refinedRect : roi;
     return (rect: finalRect, polygon: _rectToRoundedPolygon(finalRect));
   }
 
   /// Deterministic classical-CV fallback detector for bootstrapping/testing
   /// when no `.onnx` model file has been loaded yet.
-  ///
-  /// Finds enclosed bright regions (typical comic speech bubbles and white
-  /// caption boxes) using connected-component BFS on a downsampled luminance grid.
   static List<DetectionCandidate> detectClassicalCv(
     img.Image image, {
     double confidenceThreshold = AppConstants.defaultConfidenceThreshold,
   }) {
-    // Work on a compact grid for instant (<40ms) CPU execution.
-    const gridMax = 240;
+    const gridMax = 280;
     final maxSide = math.max(image.width, image.height);
     final scale = maxSide > gridMax ? gridMax / maxSide : 1.0;
     final gw = (image.width * scale).round().clamp(16, gridMax);
@@ -319,7 +466,6 @@ class BubbleDetector {
           }
         }
 
-        // Ignore huge page background regions and tiny white highlights.
         if (touchesBorder) continue;
         final areaRatio = count / totalPixels;
         if (areaRatio < 0.008 || areaRatio > 0.25) continue;
@@ -332,8 +478,6 @@ class BubbleDetector {
         final fillRatio = count / (bw * bh);
         if (fillRatio < 0.45) continue;
 
-        // Heuristic classification: crisp rectangles tend to be narration boxes;
-        // rounder regions tend to be speech bubbles.
         final type = fillRatio >= 0.86
             ? BubbleType.narrationBox
             : BubbleType.speechBubble;
