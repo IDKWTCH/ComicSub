@@ -81,6 +81,8 @@ Output JSON example:
     required String apiKey,
     required List<ComicBubble> bubbles,
     String model = AppConstants.defaultGeminiModel,
+    int maxBubblesPerBatch = AppConstants.geminiMaxBubblesPerBatch,
+    int maxCharsPerBatch = AppConstants.geminiMaxCharsPerBatch,
     void Function(int completedBatches, int totalBatches)? onProgress,
   }) async {
     final trimmedKey = apiKey.trim();
@@ -103,9 +105,14 @@ Output JSON example:
       return (translations: const <String, String>{}, failedIds: const <String>[]);
     }
 
-    final batches = buildBatches(translatable);
+    final batches = buildBatches(
+      translatable,
+      maxChars: maxCharsPerBatch,
+      maxItems: maxBubblesPerBatch,
+    );
     final allTranslations = <String, String>{};
     final failedIds = <String>[];
+    final contextTail = <Map<String, String>>[];
 
     for (var i = 0; i < batches.length; i++) {
       final batch = batches[i];
@@ -116,6 +123,7 @@ Output JSON example:
           apiKey: trimmedKey,
           model: model,
           batch: batch,
+          previousContext: List.unmodifiable(contextTail),
         );
         final parsed = parseStrictOrTolerantJson(
           rawResponse: rawText,
@@ -123,6 +131,21 @@ Output JSON example:
         );
         allTranslations.addAll(parsed.translations);
         failedIds.addAll(parsed.missingIds);
+
+        // Keep last few translated lines as read-only context for next batch
+        // so Flash-Lite keeps pronouns, names, and tone consistent.
+        for (final bubble in batch) {
+          final fa = parsed.translations[bubble.id];
+          if (fa != null && fa.trim().isNotEmpty) {
+            contextTail.add({
+              'en': bubble.originalText.trim(),
+              'fa': fa.trim(),
+            });
+            if (contextTail.length > AppConstants.geminiContextTailSize) {
+              contextTail.removeAt(0);
+            }
+          }
+        }
       } on TranslationException {
         failedIds.addAll(expectedIds);
         rethrow;
@@ -131,12 +154,18 @@ Output JSON example:
       } finally {
         onProgress?.call(i + 1, batches.length);
       }
+
+      // Gentle pacing between micro-batches avoids free-tier rate limits.
+      if (i < batches.length - 1) {
+        await Future<void>.delayed(AppConstants.geminiBatchDelay);
+      }
     }
 
     return (translations: allTranslations, failedIds: failedIds);
   }
 
-  /// Splits bubbles into token-safe batches (usually 1 batch for a whole chapter).
+  /// Splits bubbles into focused micro-batches (default 18 bubbles / 2200 chars)
+  /// so lighter models like `gemini-3.5-flash-lite` translate carefully.
   static List<List<ComicBubble>> buildBatches(
     List<ComicBubble> bubbles, {
     int maxChars = AppConstants.geminiMaxCharsPerBatch,
@@ -165,8 +194,12 @@ Output JSON example:
     return batches;
   }
 
-  /// Builds the strict text-only JSON payload sent to Gemini.
-  static Map<String, dynamic> buildRequestBody(List<ComicBubble> batch) {
+  /// Builds the strict text-only JSON payload sent to Gemini, optionally
+  /// including a tiny read-only [previousContext] tail for cross-batch continuity.
+  static Map<String, dynamic> buildRequestBody(
+    List<ComicBubble> batch, {
+    List<Map<String, String>> previousContext = const [],
+  }) {
     final entries = batch
         .map(
           (b) => {
@@ -179,6 +212,19 @@ Output JSON example:
         )
         .toList();
 
+    final promptBuffer = StringBuffer();
+    if (previousContext.isNotEmpty) {
+      promptBuffer.writeln(
+        'Read-only previous context (DO NOT include these in output JSON; use ONLY to preserve tone, names, and pronouns):',
+      );
+      promptBuffer.writeln(jsonEncode(previousContext));
+      promptBuffer.writeln();
+    }
+    promptBuffer.writeln(
+      'Translate ONLY the following ${entries.length} bubbles carefully into natural, faithful Iranian Persian JSON:',
+    );
+    promptBuffer.write(jsonEncode(entries));
+
     return {
       'system_instruction': {
         'parts': [
@@ -189,10 +235,7 @@ Output JSON example:
         {
           'role': 'user',
           'parts': [
-            {
-              'text':
-                  'Localize these comic chapter bubbles into natural, non-robotic Iranian Persian JSON:\n${jsonEncode(entries)}',
-            },
+            {'text': promptBuffer.toString()},
           ],
         },
       ],
@@ -290,6 +333,7 @@ Output JSON example:
     required String apiKey,
     required String model,
     required List<ComicBubble> batch,
+    List<Map<String, String>> previousContext = const [],
   }) async {
     final safeModel = model.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '');
     final uri = Uri.https(
@@ -304,7 +348,9 @@ Output JSON example:
             'Content-Type': 'application/json; charset=utf-8',
             'x-goog-api-key': apiKey,
           },
-          body: jsonEncode(buildRequestBody(batch)),
+          body: jsonEncode(
+            buildRequestBody(batch, previousContext: previousContext),
+          ),
         )
         .timeout(AppConstants.geminiTimeout);
 

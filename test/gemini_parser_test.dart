@@ -61,8 +61,8 @@ Hope this helps!
       expect(result.missingIds, containsAll(['p0_b0', 'p0_b1']));
     });
 
-    test('batches normal chapter into one request and splits oversized chapters', () {
-      final smallChapter = List.generate(
+    test('splits chapter into focused micro-batches for Flash-Lite accuracy', () {
+      final smallBatch = List.generate(
         10,
         (i) => ComicBubble(
           id: 'p0_b$i',
@@ -73,20 +73,45 @@ Hope this helps!
           originalText: 'Hello world $i',
         ),
       );
-      expect(GeminiTranslationService.buildBatches(smallChapter).length, equals(1));
+      expect(GeminiTranslationService.buildBatches(smallBatch).length, equals(1));
 
-      final hugeChapter = List.generate(
-        250,
+      final chapter = List.generate(
+        40,
         (i) => ComicBubble(
           id: 'p${i ~/ 5}_b${i % 5}',
           pageIndex: i ~/ 5,
           rect: const NormalizedRect(left: 0.1, top: 0.1, width: 0.2, height: 0.1),
           type: BubbleType.speechBubble,
           confidence: 0.9,
-          originalText: 'A longer comic speech bubble dialogue line number $i.',
+          originalText: 'Dialogue line number $i.',
         ),
       );
-      expect(GeminiTranslationService.buildBatches(hugeChapter).length, greaterThan(1));
+      // Default maxItems = 18 -> 40 bubbles split into 3 focused micro-batches.
+      expect(GeminiTranslationService.buildBatches(chapter).length, equals(3));
+    });
+
+    test('includes read-only previous_context tail in subsequent batch payloads', () {
+      const batch = [
+        ComicBubble(
+          id: 'p1_b0',
+          pageIndex: 1,
+          rect: NormalizedRect(left: 0.1, top: 0.1, width: 0.2, height: 0.1),
+          type: BubbleType.speechBubble,
+          confidence: 0.9,
+          originalText: 'Follow me!',
+        ),
+      ];
+      final body = GeminiTranslationService.buildRequestBody(
+        batch,
+        previousContext: const [
+          {'en': 'Stay back!', 'fa': 'عقب وایسا!'},
+        ],
+      );
+      final userText =
+          ((body['contents'] as List).first as Map)['parts'][0]['text'] as String;
+      expect(userText, contains('Read-only previous context'));
+      expect(userText, contains('عقب وایسا!'));
+      expect(userText, contains('Follow me!'));
     });
   });
 }

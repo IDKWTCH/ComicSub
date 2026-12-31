@@ -106,6 +106,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   final Set<int> _loadingPages = {};
   double _lastViewportWidth = 400.0;
 
+  // Lightweight notifier avoids rebuilding the full ReaderScreen tree while scrolling.
+  final ValueNotifier<int> _pageNotifier = ValueNotifier<int>(0);
+  Timer? _persistDebounce;
+
   // Controllers
   PageController? _pageController;
   final ScrollController _verticalController = ScrollController();
@@ -158,12 +162,21 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   @override
   void dispose() {
+    _persistDebounce?.cancel();
+    _pageNotifier.dispose();
     _verticalController.removeListener(_handleVerticalScroll);
     _zoomAnimController.dispose();
     _pageController?.dispose();
     _verticalController.dispose();
     widget.pipeline.clearCache();
     super.dispose();
+  }
+
+  void _scheduleDebouncedPersist() {
+    _persistDebounce?.cancel();
+    _persistDebounce = Timer(const Duration(milliseconds: 650), () {
+      if (mounted) unawaited(_persistProgress());
+    });
   }
 
   Future<void> _initReader() async {
@@ -203,6 +216,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       final startPage = sidecar.lastPageIndex.clamp(0, pages.length - 1);
       _pageController?.dispose();
       _pageController = PageController(initialPage: startPage);
+      _pageNotifier.value = startPage;
 
       setState(() {
         _pageIds = pages;
@@ -275,8 +289,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       active = i;
     }
     if (active != _currentPage) {
-      setState(() => _currentPage = active);
-      unawaited(_persistProgress());
+      _currentPage = active;
+      _pageNotifier.value = active;
+      _scheduleDebouncedPersist();
     }
   }
 
@@ -294,8 +309,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       _verticalController.jumpTo(target);
     }
     if (index != _currentPage) {
-      setState(() => _currentPage = index);
-      unawaited(_persistProgress());
+      _currentPage = index;
+      _pageNotifier.value = index;
+      _scheduleDebouncedPersist();
     }
   }
 
@@ -326,10 +342,10 @@ class _ReaderScreenState extends State<ReaderScreen>
           if (index < _pageSizes.length) {
             _pageSizes[index] = prepared.size;
           }
-          // Bound memory on long chapters.
-          if (_displayPages.length > 7) {
+          // Bound memory while avoiding re-render thrashing on nearby pages.
+          if (_displayPages.length > 12) {
             final stale = _displayPages.keys
-                .where((k) => (k - _currentPage).abs() > 3)
+                .where((k) => (k - _currentPage).abs() > 5)
                 .toList();
             for (final k in stale) {
               _displayPages.remove(k);
@@ -646,11 +662,12 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   Future<void> _onHorizontalPageChanged(int index) async {
     if (index == _currentPage) return;
-    setState(() => _currentPage = index);
+    _currentPage = index;
+    _pageNotifier.value = index;
     unawaited(_ensurePageLoaded(index));
     if (index + 1 < _pageIds.length) unawaited(_ensurePageLoaded(index + 1));
     _resetZoom();
-    await _persistProgress();
+    _scheduleDebouncedPersist();
   }
 
   // -------------------- Persistence, OCR & Translation --------------------
@@ -1149,15 +1166,19 @@ class _ReaderScreenState extends State<ReaderScreen>
                               onPointerUp: _onPointerUp,
                               onPointerCancel: _onPointerUp,
                               child: ClipRect(
-                                child: Transform(
-                                  alignment: Alignment.center,
-                                  transform: Matrix4.identity()
-                                    ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
-                                    ..scaleByDouble(_scale, _scale, 1.0, 1.0),
-                                  child: _readingMode == ReadingMode.verticalScroll
-                                      ? _buildVerticalReader(preset, viewport)
-                                      : _buildHorizontalReader(preset, viewport),
-                                ),
+                                child: (_scale <= 1.001 && _pan == Offset.zero)
+                                    ? (_readingMode == ReadingMode.verticalScroll
+                                        ? _buildVerticalReader(preset, viewport)
+                                        : _buildHorizontalReader(preset, viewport))
+                                    : Transform(
+                                        alignment: Alignment.center,
+                                        transform: Matrix4.identity()
+                                          ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
+                                          ..scaleByDouble(_scale, _scale, 1.0, 1.0),
+                                        child: _readingMode == ReadingMode.verticalScroll
+                                            ? _buildVerticalReader(preset, viewport)
+                                            : _buildHorizontalReader(preset, viewport),
+                                      ),
                               ),
                             ),
                           ),
@@ -1172,7 +1193,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                               ),
                             ),
 
-                          // Google Drive-style floating page pill
+                          // Google Drive-style floating page pill (zero full-tree rebuilds!)
                           Positioned(
                             top: _showControls ? 74 : 14,
                             right: 14,
@@ -1191,13 +1212,16 @@ class _ReaderScreenState extends State<ReaderScreen>
                                     color: Colors.white.withValues(alpha: 0.14),
                                   ),
                                 ),
-                                child: Text(
-                                  '${_currentPage + 1} / ${_pageIds.length}',
-                                  textDirection: TextDirection.ltr,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: Colors.white,
+                                child: ValueListenableBuilder<int>(
+                                  valueListenable: _pageNotifier,
+                                  builder: (_, pageIdx, _) => Text(
+                                    '${pageIdx + 1} / ${_pageIds.length}',
+                                    textDirection: TextDirection.ltr,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -1370,69 +1394,71 @@ class _ReaderScreenState extends State<ReaderScreen>
         : const _PageSize(1000, 1400);
     final size = display?.size ?? fallbackSize;
 
-    // Exact AspectRatio container reserved immediately so continuous scrolling
-    // NEVER jumps when images finish decoding!
-    final content = AspectRatio(
-      aspectRatio: size.aspectRatio,
-      child: display == null
-          ? ColoredBox(
-              color: preset.surface,
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(
-                      color: preset.primary,
-                      strokeWidth: 2,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'صفحه ${index + 1}',
-                      style: TextStyle(fontSize: 12, color: preset.textSecondary),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : Stack(
-              fit: StackFit.expand,
-              children: [
-                if (display.slices.length == 1)
-                  Image.memory(
-                    display.slices.first.bytes,
-                    fit: BoxFit.fill,
-                    filterQuality: FilterQuality.high,
-                    gaplessPlayback: true,
-                  )
-                else
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+    // Exact AspectRatio container reserved immediately + RepaintBoundary so
+    // scrolling moves cached GPU textures cleanly at 120Hz without re-rasterizing!
+    final content = RepaintBoundary(
+      child: AspectRatio(
+        aspectRatio: size.aspectRatio,
+        child: display == null
+            ? ColoredBox(
+                color: preset.surface,
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      for (final slice in display.slices)
-                        Expanded(
-                          flex: slice.height,
-                          child: Image.memory(
-                            slice.bytes,
-                            fit: BoxFit.fill,
-                            filterQuality: FilterQuality.high,
-                            gaplessPlayback: true,
-                          ),
-                        ),
+                      CircularProgressIndicator(
+                        color: preset.primary,
+                        strokeWidth: 2,
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'صفحه ${index + 1}',
+                        style: TextStyle(fontSize: 12, color: preset.textSecondary),
+                      ),
                     ],
                   ),
-                Positioned.fill(
-                  child: BubbleOverlay(
-                    pageData: pageData,
-                    showTranslation: _showTranslation,
-                    eraserMode: _eraserMode,
-                    highlightOutlines: _highlightOutlines,
-                    activeEraserRadius: _eraserRadius,
-                    onBubbleTap: _openBubbleEdit,
-                    onEraserStroke: (stroke) => _addEraserStroke(index, stroke),
-                  ),
                 ),
-              ],
-            ),
+              )
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (display.slices.length == 1)
+                    Image.memory(
+                      display.slices.first.bytes,
+                      fit: BoxFit.fill,
+                      filterQuality: FilterQuality.medium,
+                      gaplessPlayback: true,
+                    )
+                  else
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final slice in display.slices)
+                          Expanded(
+                            flex: slice.height,
+                            child: Image.memory(
+                              slice.bytes,
+                              fit: BoxFit.fill,
+                              filterQuality: FilterQuality.medium,
+                              gaplessPlayback: true,
+                            ),
+                          ),
+                      ],
+                    ),
+                  Positioned.fill(
+                    child: BubbleOverlay(
+                      pageData: pageData,
+                      showTranslation: _showTranslation,
+                      eraserMode: _eraserMode,
+                      highlightOutlines: _highlightOutlines,
+                      activeEraserRadius: _eraserRadius,
+                      onBubbleTap: _openBubbleEdit,
+                      onEraserStroke: (stroke) => _addEraserStroke(index, stroke),
+                    ),
+                  ),
+                ],
+              ),
+      ),
     );
 
     return GestureDetector(
@@ -1564,21 +1590,24 @@ class _ReaderScreenState extends State<ReaderScreen>
                 inactiveTrackColor: preset.border,
                 thumbColor: preset.primary,
               ),
-              child: Slider(
-                value: _currentPage
-                    .toDouble()
-                    .clamp(0, (_pageIds.length - 1).toDouble()),
-                min: 0,
-                max: (_pageIds.length - 1).toDouble(),
-                onChanged: (v) {
-                  final target = v.round();
-                  if (_readingMode.isHorizontal) {
-                    _pageController?.jumpToPage(target);
-                    unawaited(_onHorizontalPageChanged(target));
-                  } else {
-                    _jumpToVerticalPage(target, animate: false);
-                  }
-                },
+              child: ValueListenableBuilder<int>(
+                valueListenable: _pageNotifier,
+                builder: (_, pageIdx, _) => Slider(
+                  value: pageIdx
+                      .toDouble()
+                      .clamp(0, (_pageIds.length - 1).toDouble()),
+                  min: 0,
+                  max: (_pageIds.length - 1).toDouble(),
+                  onChanged: (v) {
+                    final target = v.round();
+                    if (_readingMode.isHorizontal) {
+                      _pageController?.jumpToPage(target);
+                      unawaited(_onHorizontalPageChanged(target));
+                    } else {
+                      _jumpToVerticalPage(target, animate: false);
+                    }
+                  },
+                ),
               ),
             ),
           const SizedBox(height: 2),

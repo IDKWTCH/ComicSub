@@ -238,15 +238,14 @@ class BubbleDetectorChannelHandler(
         close()
         return try {
             val env = OrtEnvironment.getEnvironment()
+            val cores = Runtime.getRuntime().availableProcessors()
+            val threads = cores.coerceIn(2, 6)
             val options = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(max(1, Runtime.getRuntime().availableProcessors() / 2))
-                try {
-                    addNnapi()
-                    backendName = "onnx-nnapi (${candidateFile.name})"
-                } catch (_: Exception) {
-                    backendName = "onnx-cpu (${candidateFile.name})"
-                }
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setIntraOpNumThreads(threads)
+                setInterOpNumThreads(2)
             }
+            backendName = "onnx-cpu-${threads}t (${candidateFile.name})"
             session = env.createSession(candidateFile.absolutePath, options)
             ortEnv = env
             loadedModelPath = candidateFile.absolutePath

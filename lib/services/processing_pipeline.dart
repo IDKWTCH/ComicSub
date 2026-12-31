@@ -89,7 +89,37 @@ class ProcessingPipeline {
       );
     }
 
-    // Decode at crisp full width (never crush tall stitched manhwa strips!).
+    // Fast path (Android): send page bytes + all rects ONCE to native Kotlin
+    // parallel ML Kit OCR (skips pure-Dart decode/convolution/PNG encode!).
+    final batchTexts = await _ocrService.recognizeBubblesBatch(
+      pageBytes: pageBytes,
+      rects: detection.bubbles.map((b) => b.rect).toList(),
+    );
+    if (batchTexts != null && batchTexts.length == detection.bubbles.length) {
+      final withOcr = <ComicBubble>[];
+      for (var i = 0; i < detection.bubbles.length; i++) {
+        final bubble = detection.bubbles[i];
+        final text = batchTexts[i];
+        final isShout = OcrService.looksLikeShout(text);
+        withOcr.add(
+          bubble.copyWith(
+            originalText: text,
+            isShout: isShout,
+            fontFamily:
+                isShout ? AppConstants.fontShout : AppConstants.fontDialogue,
+          ),
+        );
+      }
+      final sorted = ReadingOrderSorter.sortBubbles(withOcr, readingMode);
+      return ComicPageData(
+        pageIndex: pageIndex,
+        pageName: pageName,
+        bubbles: sorted,
+        processedWithModel: detection.backendName,
+      );
+    }
+
+    // Fallback path (Windows desktop / unit tests): decode in Isolate.
     final decoded = await Isolate.run(() {
       final raw = img.decodeImage(pageBytes);
       if (raw == null) return null;

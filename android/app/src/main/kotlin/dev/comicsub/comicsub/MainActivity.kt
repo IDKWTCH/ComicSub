@@ -161,6 +161,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        archiveHandler.close()
         ocrHandler.close()
         detectorHandler.close()
         scope.cancel()

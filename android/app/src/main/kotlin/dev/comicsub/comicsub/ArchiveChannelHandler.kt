@@ -162,30 +162,68 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
         }
     }
 
-    private fun getPdfPageCount(path: String): Int {
-        val file = File(path)
-        if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            PdfRenderer(fd).use { renderer ->
-                return renderer.pageCount
+    private val pdfLock = Any()
+    private var cachedPdfPath: String? = null
+    private var cachedPdfFd: ParcelFileDescriptor? = null
+    private var cachedPdfRenderer: PdfRenderer? = null
+
+    private fun <T> withPdfRenderer(path: String, block: (PdfRenderer) -> T): T {
+        synchronized(pdfLock) {
+            if (cachedPdfPath != path || cachedPdfRenderer == null) {
+                closePdfLocked()
+                val file = File(path)
+                if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
+                val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                try {
+                    val renderer = PdfRenderer(fd)
+                    cachedPdfPath = path
+                    cachedPdfFd = fd
+                    cachedPdfRenderer = renderer
+                } catch (e: Exception) {
+                    fd.close()
+                    throw e
+                }
             }
+            return block(cachedPdfRenderer!!)
         }
+    }
+
+    private fun closePdfLocked() {
+        try {
+            cachedPdfRenderer?.close()
+        } catch (_: Exception) {
+            // Safe teardown.
+        }
+        try {
+            cachedPdfFd?.close()
+        } catch (_: Exception) {
+            // Safe teardown.
+        }
+        cachedPdfRenderer = null
+        cachedPdfFd = null
+        cachedPdfPath = null
+    }
+
+    fun close() {
+        synchronized(pdfLock) {
+            closePdfLocked()
+        }
+    }
+
+    private fun getPdfPageCount(path: String): Int {
+        return withPdfRenderer(path) { renderer -> renderer.pageCount }
     }
 
     /** Returns exact width/height metadata for every PDF page so the reader reserves exact scroll layout heights before decoding. */
     private fun getPdfPageSizes(path: String): List<Map<String, Int>> {
-        val file = File(path)
-        if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            PdfRenderer(fd).use { renderer ->
-                val sizes = ArrayList<Map<String, Int>>(renderer.pageCount)
-                for (i in 0 until renderer.pageCount) {
-                    renderer.openPage(i).use { page ->
-                        sizes.add(mapOf("w" to page.width, "h" to page.height))
-                    }
+        return withPdfRenderer(path) { renderer ->
+            val sizes = ArrayList<Map<String, Int>>(renderer.pageCount)
+            for (i in 0 until renderer.pageCount) {
+                renderer.openPage(i).use { page ->
+                    sizes.add(mapOf("w" to page.width, "h" to page.height))
                 }
-                return sizes
             }
+            sizes
         }
     }
 
@@ -194,34 +232,28 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
      * pages to a blurry 136px sliver!). Caps bitmap memory safely at 3800px height.
      */
     private fun renderPdfPage(path: String, pageIndex: Int, targetWidth: Int): ByteArray {
-        val file = File(path)
-        if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            PdfRenderer(fd).use { renderer ->
-                if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
-                    throw IndexOutOfBoundsException("Invalid PDF page index: $pageIndex")
-                }
-                renderer.openPage(pageIndex).use { page ->
-                    val pw = page.width.coerceAtLeast(1).toFloat()
-                    val ph = page.height.coerceAtLeast(1).toFloat()
-                    // Scale by target WIDTH for crisp Retina/OLED sharpness,
-                    // capping single full-page bitmap height so OOM never happens.
-                    val widthScale = targetWidth.toFloat() / pw
-                    val maxHeightScale = MAX_FULL_BITMAP_HEIGHT.toFloat() / ph
-                    val scale = min(widthScale, maxHeightScale)
-                    val width = (pw * scale).toInt().coerceIn(64, targetWidth)
-                    val height = (ph * scale).toInt().coerceIn(64, MAX_FULL_BITMAP_HEIGHT)
+        return withPdfRenderer(path) { renderer ->
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
+                throw IndexOutOfBoundsException("Invalid PDF page index: $pageIndex")
+            }
+            renderer.openPage(pageIndex).use { page ->
+                val pw = page.width.coerceAtLeast(1).toFloat()
+                val ph = page.height.coerceAtLeast(1).toFloat()
+                val widthScale = targetWidth.toFloat() / pw
+                val maxHeightScale = MAX_FULL_BITMAP_HEIGHT.toFloat() / ph
+                val scale = min(widthScale, maxHeightScale)
+                val width = (pw * scale).toInt().coerceIn(64, targetWidth)
+                val height = (ph * scale).toInt().coerceIn(64, MAX_FULL_BITMAP_HEIGHT)
 
-                    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-                    try {
-                        bitmap.eraseColor(Color.WHITE)
-                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        val out = ByteArrayOutputStream()
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                        return out.toByteArray()
-                    } finally {
-                        bitmap.recycle()
-                    }
+                val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    val out = ByteArrayOutputStream()
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    out.toByteArray()
+                } finally {
+                    bitmap.recycle()
                 }
             }
         }
@@ -229,8 +261,7 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
 
     /**
      * Vector-sharp tiled PDF region rendering (Drive PDF Viewer style).
-     * Renders a vertical slice `[startYFraction .. startYFraction + heightFraction]`
-     * at full [targetWidth] resolution (e.g., 1440px wide even for 15,000px-tall strips!).
+     * Reuses the open PdfRenderer so scrolling through stitched tall strips stays smooth.
      */
     private fun renderPdfRegion(
         path: String,
@@ -239,36 +270,32 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
         startYFraction: Double,
         heightFraction: Double,
     ): ByteArray {
-        val file = File(path)
-        if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
-            PdfRenderer(fd).use { renderer ->
-                if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
-                    throw IndexOutOfBoundsException("Invalid PDF page index: $pageIndex")
-                }
-                renderer.openPage(pageIndex).use { page ->
-                    val pw = page.width.coerceAtLeast(1).toFloat()
-                    val ph = page.height.coerceAtLeast(1).toFloat()
-                    val scale = targetWidth.toFloat() / pw
+        return withPdfRenderer(path) { renderer ->
+            if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
+                throw IndexOutOfBoundsException("Invalid PDF page index: $pageIndex")
+            }
+            renderer.openPage(pageIndex).use { page ->
+                val pw = page.width.coerceAtLeast(1).toFloat()
+                val ph = page.height.coerceAtLeast(1).toFloat()
+                val scale = targetWidth.toFloat() / pw
 
-                    val fullScaledH = ph * scale
-                    val startY = (startYFraction * fullScaledH).toFloat()
-                    val regionH = (heightFraction * fullScaledH).toInt().coerceIn(16, MAX_TILE_HEIGHT)
+                val fullScaledH = ph * scale
+                val startY = (startYFraction * fullScaledH).toFloat()
+                val regionH = (heightFraction * fullScaledH).toInt().coerceIn(16, MAX_TILE_HEIGHT)
 
-                    val bitmap = Bitmap.createBitmap(targetWidth, regionH, Bitmap.Config.ARGB_8888)
-                    try {
-                        bitmap.eraseColor(Color.WHITE)
-                        val matrix = Matrix().apply {
-                            setScale(scale, scale)
-                            postTranslate(0f, -startY)
-                        }
-                        page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        val out = ByteArrayOutputStream()
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                        return out.toByteArray()
-                    } finally {
-                        bitmap.recycle()
+                val bitmap = Bitmap.createBitmap(targetWidth, regionH, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(Color.WHITE)
+                    val matrix = Matrix().apply {
+                        setScale(scale, scale)
+                        postTranslate(0f, -startY)
                     }
+                    page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    val out = ByteArrayOutputStream()
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    out.toByteArray()
+                } finally {
+                    bitmap.recycle()
                 }
             }
         }
