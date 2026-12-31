@@ -1,0 +1,218 @@
+name: Build & Verify ComicSub
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_windows:
+        description: 'Build Windows x64 release artifact'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comicsub-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Analyze, Test & Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.0'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Static analysis
+        run: flutter analyze --fatal-infos
+
+      - name: Run unit & widget tests
+        run: flutter test
+
+      - name: Security configuration audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Checking AndroidManifest.xml security flags..."
+          grep -q 'android:allowBackup="false"' android/app/src/main/AndroidManifest.xml
+          grep -q 'android:usesCleartextTraffic="false"' android/app/src/main/AndroidManifest.xml
+          grep -q 'android:networkSecurityConfig="@xml/network_security_config"' android/app/src/main/AndroidManifest.xml
+          grep -q 'android:dataExtractionRules="@xml/data_extraction_rules"' android/app/src/main/AndroidManifest.xml
+
+          echo "Checking network_security_config.xml blocks cleartext..."
+          grep -q 'cleartextTrafficPermitted="false"' android/app/src/main/res/xml/network_security_config.xml
+
+          echo "Checking Gradle release block has NO debug signing fallback..."
+          ! grep -E 'signingConfigs\.getByName\("debug"\)' android/app/build.gradle.kts
+
+          echo "Scanning repository for accidentally committed Google API keys..."
+          if grep -rnE 'AIza[0-9A-Za-z_-]{35}' lib/ android/ windows/ test/ 2>/dev/null; then
+            echo "::error::Potential hardcoded Google API key detected!"
+            exit 1
+          fi
+
+          echo "Security configuration audit passed."
+
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.0'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Check signing secrets availability
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$STORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets detected."
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+              echo "::error::Tagged release requires ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD secrets."
+              exit 1
+            fi
+            echo "::warning::Release signing secrets are not configured yet. Building an explicitly labeled preview DEBUG APK (release signing fallback remains strictly disabled in Gradle)."
+          fi
+
+      - name: Build SIGNED Release APK (arm64-v8a)
+        if: steps.signing.outputs.configured == 'true'
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="$RUNNER_TEMP/comicsub-release.jks"
+          export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+
+          APK_PATH="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          if [[ -n "$APKSIGNER" ]]; then
+            "$APKSIGNER" verify --print-certs "$APK_PATH"
+          fi
+          sha256sum "$APK_PATH" > "$APK_PATH.sha256"
+
+      - name: Clean up temporary keystore
+        if: always() && steps.signing.outputs.configured == 'true'
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/comicsub-release.jks"
+
+      - name: Upload SIGNED Release APK
+        if: steps.signing.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComicSub-release-signed-arm64-v8a
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk.sha256
+
+      - name: Build Preview DEBUG APK (arm64-v8a)
+        if: steps.signing.outputs.configured == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --target-platform android-arm64
+          APK_PATH="build/app/outputs/flutter-apk/app-debug.apk"
+          PREVIEW_PATH="build/app/outputs/flutter-apk/ComicSub-preview-debug-arm64-v8a.apk"
+          cp "$APK_PATH" "$PREVIEW_PATH"
+          sha256sum "$PREVIEW_PATH" > "$PREVIEW_PATH.sha256"
+
+      - name: Upload Preview DEBUG APK
+        if: steps.signing.outputs.configured == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComicSub-preview-debug-arm64-v8a
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            build/app/outputs/flutter-apk/ComicSub-preview-debug-arm64-v8a.apk
+            build/app/outputs/flutter-apk/ComicSub-preview-debug-arm64-v8a.apk.sha256
+
+  build-windows:
+    name: Build Windows Desktop (x64)
+    needs: verify
+    if: github.event_name != 'workflow_dispatch' || inputs.build_windows == true
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.0'
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows x64 release
+        run: flutter build windows --release
+
+      - name: Package Windows release & SHA-256
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "ComicSub-windows-x64-release.zip" -Force
+          (Get-FileHash "ComicSub-windows-x64-release.zip" -Algorithm SHA256).Hash | Out-File -FilePath "ComicSub-windows-x64-release.zip.sha256" -Encoding ascii
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ComicSub-windows-x64-release
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            ComicSub-windows-x64-release.zip
+            ComicSub-windows-x64-release.zip.sha256
