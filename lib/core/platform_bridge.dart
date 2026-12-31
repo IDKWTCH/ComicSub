@@ -129,6 +129,36 @@ class PlatformBridge {
     return null;
   }
 
+  /// Returns the file path passed via Android VIEW/SEND intent on cold launch.
+  Future<String?> getInitialIntentFile() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('getInitialIntentFile');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Registers a callback invoked when the user opens a PDF/CBZ from Telegram
+  /// or a file manager while ComicSub is already running.
+  void setExternalFileHandler(void Function(String path)? onOpened) {
+    if (!Platform.isAndroid) return;
+    if (onOpened == null) {
+      _channel.setMethodCallHandler(null);
+      return;
+    }
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onExternalFileOpened') {
+        final path = call.arguments as String?;
+        if (path != null && path.isNotEmpty) {
+          onOpened(path);
+        }
+      }
+    });
+  }
+
   /// Checks whether the app can read a direct path on Android.
   Future<bool> isNativeChannelAvailable() async {
     if (!Platform.isAndroid) return false;

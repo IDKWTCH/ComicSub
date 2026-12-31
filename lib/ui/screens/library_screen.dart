@@ -55,13 +55,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
+    widget.platformBridge.setExternalFileHandler((path) {
+      if (mounted) {
+        _addAndOpenPath(path);
+      }
+    });
     _loadInitial();
+  }
+
+  @override
+  void dispose() {
+    widget.platformBridge.setExternalFileHandler(null);
+    super.dispose();
   }
 
   Future<void> _loadInitial() async {
     final items = await widget.sidecarRepository.loadLibrary();
     final hasKey = await widget.secureStorage.hasGeminiApiKey();
     final hasPerm = await widget.platformBridge.hasAllFilesPermission();
+    final intentFile = await widget.platformBridge.getInitialIntentFile();
     if (!mounted) return;
     setState(() {
       _items = items;
@@ -69,6 +81,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
       _hasPermission = hasPerm;
       _loading = false;
     });
+    if (intentFile != null && intentFile.isNotEmpty) {
+      await _addAndOpenPath(intentFile);
+    }
   }
 
   Future<void> _openComicFile() async {
@@ -130,9 +145,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ? ComicFormat.folder
         : (ComicFormat.fromPath(path) ?? ComicFormat.cbz);
     final id = SidecarRepository.computeComicId(path);
-    final title = format == ComicFormat.folder
+    final rawTitle = format == ComicFormat.folder
         ? p.basename(path)
         : p.basenameWithoutExtension(path);
+    final title = rawTitle.replaceAll('_', ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
 
     var existingIndex = _items.indexWhere((e) => e.id == id);
     final item = existingIndex >= 0

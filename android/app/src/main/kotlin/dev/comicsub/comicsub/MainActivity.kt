@@ -27,9 +27,11 @@ class MainActivity : FlutterActivity() {
     private lateinit var archiveHandler: ArchiveChannelHandler
     private lateinit var ocrHandler: OcrChannelHandler
     private lateinit var detectorHandler: BubbleDetectorChannelHandler
+    private lateinit var storageChannel: MethodChannel
 
     private var pendingResult: MethodChannel.Result? = null
     private var pendingRequestCode: Int = 0
+    private var initialExternalFilePath: String? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -68,11 +70,17 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // 2. Storage, permissions, SAF pickers & temp cache cleanup channel
-        MethodChannel(messenger, STORAGE_CHANNEL).setMethodCallHandler { call, result ->
+        // 2. Storage, permissions, SAF pickers, external VIEW/SEND intents & cache cleanup
+        storageChannel = MethodChannel(messenger, STORAGE_CHANNEL)
+        storageChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getAppFilesDir" -> result.success(filesDir.absolutePath)
                 "getCacheDir" -> result.success(cacheDir.absolutePath)
+                "getInitialIntentFile" -> {
+                    val path = initialExternalFilePath
+                    initialExternalFilePath = null
+                    result.success(path)
+                }
                 "clearCache" -> {
                     scope.launch {
                         val freed = withContext(Dispatchers.IO) { clearDir(cacheDir) }
@@ -104,7 +112,7 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // 3. Streaming Archive & PDF Reader channel
+        // 3. Streaming Archive & High-DPI Tiled PDF Reader channel
         MethodChannel(messenger, ARCHIVE_CHANNEL).setMethodCallHandler(archiveHandler)
 
         // 4. Offline Google ML Kit Latin OCR channel
@@ -112,6 +120,44 @@ class MainActivity : FlutterActivity() {
 
         // 5. On-Device ONNX Runtime Bubble Detector channel
         MethodChannel(messenger, DETECTOR_CHANNEL).setMethodCallHandler(detectorHandler)
+
+        // Capture cold-start VIEW/SEND intent (e.g., opened from Telegram or File Manager)
+        captureExternalIntent(intent, notifyFlutter = false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureExternalIntent(intent, notifyFlutter = true)
+    }
+
+    private fun captureExternalIntent(intent: Intent?, notifyFlutter: Boolean) {
+        if (intent == null) return
+        val uri: Uri? = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.data
+            Intent.ACTION_SEND -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+            }
+            else -> null
+        }
+        if (uri == null) return
+
+        scope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                resolveDirectOrStagedComicPath(uri, subDir = "external_opens")
+            } ?: return@launch
+
+            if (notifyFlutter && ::storageChannel.isInitialized) {
+                storageChannel.invokeMethod("onExternalFileOpened", resolved)
+            } else {
+                initialExternalFilePath = resolved
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -249,7 +295,10 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
-    private fun resolveDirectOrStagedComicPath(uri: Uri): String? {
+    private fun resolveDirectOrStagedComicPath(
+        uri: Uri,
+        subDir: String = "saf_imports",
+    ): String? {
         // Prefer direct original storage path (zero duplication into cache).
         if (uri.scheme == "file") {
             return uri.path
@@ -265,13 +314,35 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // Scoped storage fallback when direct path is blocked by OS.
-        val name = queryDisplayName(uri) ?: "imported_comic.cbz"
-        val safeName = name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val destDir = File(cacheDir, "saf_imports").apply { mkdirs() }
-        val destFile = File(destDir, safeName)
+        // Scoped storage / Telegram content provider fallback (with size guard).
+        val mime = contentResolver.getType(uri) ?: ""
+        val fallbackExt = when {
+            mime.contains("pdf", ignoreCase = true) -> ".pdf"
+            mime.contains("cbr", ignoreCase = true) || mime.contains("rar", ignoreCase = true) -> ".cbr"
+            else -> ".cbz"
+        }
+        val rawName = queryDisplayName(uri) ?: "shared_comic$fallbackExt"
+        val safeBase = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "shared_comic$fallbackExt" }
+        val finalName = if (safeBase.contains('.')) safeBase else "$safeBase$fallbackExt"
+
+        val destDir = File(cacheDir, subDir).apply { mkdirs() }
+        val destFile = File(destDir, finalName)
         contentResolver.openInputStream(uri)?.use { input ->
-            destFile.outputStream().use { output -> input.copyTo(output) }
+            destFile.outputStream().use { output ->
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_EXTERNAL_FILE_BYTES) {
+                        output.close()
+                        destFile.delete()
+                        return null
+                    }
+                    output.write(buffer, 0, read)
+                }
+            }
         } ?: return null
         return destFile.absolutePath
     }
@@ -322,6 +393,8 @@ class MainActivity : FlutterActivity() {
         private const val ARCHIVE_CHANNEL = "dev.comicsub/archive"
         private const val OCR_CHANNEL = "dev.comicsub/ocr"
         private const val DETECTOR_CHANNEL = "dev.comicsub/detector"
+
+        private const val MAX_EXTERNAL_FILE_BYTES = 250L * 1024L * 1024L // 250 MB
 
         private const val REQ_PICK_COMIC_FILE = 4101
         private const val REQ_PICK_COMIC_FOLDER = 4102

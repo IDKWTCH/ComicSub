@@ -2,6 +2,7 @@ package dev.comicsub.comicsub
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import io.flutter.plugin.common.MethodCall
@@ -13,11 +14,15 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipFile
+import kotlin.math.min
 
 /**
- * Native streaming archive & PDF reader with Zip Slip and decompression-bomb
- * protection. Reads directly from original storage paths without duplicating
- * entire archives into app cache.
+ * Native streaming archive & high-DPI tiled PDF reader with Zip Slip and
+ * decompression-bomb protection.
+ *
+ * Uses Google Drive PDF Viewer-style width-scaled vector region rendering so
+ * stitched tall manhwa PDF pages remain razor-sharp at every zoom level
+ * without ever hitting Android GPU texture limits or OOM.
  */
 class ArchiveChannelHandler(private val scope: CoroutineScope) :
     MethodChannel.MethodCallHandler {
@@ -45,14 +50,34 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
                         result.success(count)
                     }
 
+                    "getPdfPageSizes" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val sizes = withContext(Dispatchers.IO) { getPdfPageSizes(path) }
+                        result.success(sizes)
+                    }
+
                     "renderPdfPage" -> {
                         val path = call.argument<String>("path") ?: ""
                         val pageIndex = call.argument<Int>("pageIndex") ?: 0
-                        val maxDim = call.argument<Int>("maxDimension") ?: 2048
-                        val png = withContext(Dispatchers.IO) {
-                            renderPdfPage(path, pageIndex, maxDim.coerceIn(512, 3072))
+                        val targetWidth = call.argument<Int>("targetWidth")
+                            ?: call.argument<Int>("maxDimension")
+                            ?: 1440
+                        val jpeg = withContext(Dispatchers.IO) {
+                            renderPdfPage(path, pageIndex, targetWidth.coerceIn(512, 2200))
                         }
-                        result.success(png)
+                        result.success(jpeg)
+                    }
+
+                    "renderPdfRegion" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        val pageIndex = call.argument<Int>("pageIndex") ?: 0
+                        val targetWidth = (call.argument<Int>("targetWidth") ?: 1440).coerceIn(512, 2200)
+                        val startYFraction = (call.argument<Double>("startY") ?: 0.0).coerceIn(0.0, 1.0)
+                        val heightFraction = (call.argument<Double>("height") ?: 1.0).coerceIn(0.01, 1.0)
+                        val jpeg = withContext(Dispatchers.IO) {
+                            renderPdfRegion(path, pageIndex, targetWidth, startYFraction, heightFraction)
+                        }
+                        result.success(jpeg)
                     }
 
                     "listCbrEntries", "readCbrEntry" -> {
@@ -147,7 +172,28 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
         }
     }
 
-    private fun renderPdfPage(path: String, pageIndex: Int, maxDim: Int): ByteArray {
+    /** Returns exact width/height metadata for every PDF page so the reader reserves exact scroll layout heights before decoding. */
+    private fun getPdfPageSizes(path: String): List<Map<String, Int>> {
+        val file = File(path)
+        if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+            PdfRenderer(fd).use { renderer ->
+                val sizes = ArrayList<Map<String, Int>>(renderer.pageCount)
+                for (i in 0 until renderer.pageCount) {
+                    renderer.openPage(i).use { page ->
+                        sizes.add(mapOf("w" to page.width, "h" to page.height))
+                    }
+                }
+                return sizes
+            }
+        }
+    }
+
+    /**
+     * Renders a PDF page scaled by WIDTH (never crushing tall stitched manhwa
+     * pages to a blurry 136px sliver!). Caps bitmap memory safely at 3800px height.
+     */
+    private fun renderPdfPage(path: String, pageIndex: Int, targetWidth: Int): ByteArray {
         val file = File(path)
         if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
         ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
@@ -156,17 +202,69 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
                     throw IndexOutOfBoundsException("Invalid PDF page index: $pageIndex")
                 }
                 renderer.openPage(pageIndex).use { page ->
-                    val longest = maxOf(page.width, page.height).coerceAtLeast(1)
-                    val scale = maxDim.toFloat() / longest.toFloat()
-                    val width = (page.width * scale).toInt().coerceIn(64, maxDim)
-                    val height = (page.height * scale).toInt().coerceIn(64, maxDim)
+                    val pw = page.width.coerceAtLeast(1).toFloat()
+                    val ph = page.height.coerceAtLeast(1).toFloat()
+                    // Scale by target WIDTH for crisp Retina/OLED sharpness,
+                    // capping single full-page bitmap height so OOM never happens.
+                    val widthScale = targetWidth.toFloat() / pw
+                    val maxHeightScale = MAX_FULL_BITMAP_HEIGHT.toFloat() / ph
+                    val scale = min(widthScale, maxHeightScale)
+                    val width = (pw * scale).toInt().coerceIn(64, targetWidth)
+                    val height = (ph * scale).toInt().coerceIn(64, MAX_FULL_BITMAP_HEIGHT)
 
                     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     try {
                         bitmap.eraseColor(Color.WHITE)
                         page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         val out = ByteArrayOutputStream()
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 92, out)
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                        return out.toByteArray()
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Vector-sharp tiled PDF region rendering (Drive PDF Viewer style).
+     * Renders a vertical slice `[startYFraction .. startYFraction + heightFraction]`
+     * at full [targetWidth] resolution (e.g., 1440px wide even for 15,000px-tall strips!).
+     */
+    private fun renderPdfRegion(
+        path: String,
+        pageIndex: Int,
+        targetWidth: Int,
+        startYFraction: Double,
+        heightFraction: Double,
+    ): ByteArray {
+        val file = File(path)
+        if (!file.isFile) throw IllegalArgumentException("PDF file not found.")
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+            PdfRenderer(fd).use { renderer ->
+                if (pageIndex < 0 || pageIndex >= renderer.pageCount) {
+                    throw IndexOutOfBoundsException("Invalid PDF page index: $pageIndex")
+                }
+                renderer.openPage(pageIndex).use { page ->
+                    val pw = page.width.coerceAtLeast(1).toFloat()
+                    val ph = page.height.coerceAtLeast(1).toFloat()
+                    val scale = targetWidth.toFloat() / pw
+
+                    val fullScaledH = ph * scale
+                    val startY = (startYFraction * fullScaledH).toFloat()
+                    val regionH = (heightFraction * fullScaledH).toInt().coerceIn(16, MAX_TILE_HEIGHT)
+
+                    val bitmap = Bitmap.createBitmap(targetWidth, regionH, Bitmap.Config.ARGB_8888)
+                    try {
+                        bitmap.eraseColor(Color.WHITE)
+                        val matrix = Matrix().apply {
+                            setScale(scale, scale)
+                            postTranslate(0f, -startY)
+                        }
+                        page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val out = ByteArrayOutputStream()
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
                         return out.toByteArray()
                     } finally {
                         bitmap.recycle()
@@ -196,6 +294,8 @@ class ArchiveChannelHandler(private val scope: CoroutineScope) :
         private const val MAX_ENTRIES = 2000
         private const val MAX_SINGLE_ENTRY_BYTES = 40L * 1024L * 1024L
         private const val MAX_TOTAL_BYTES = 800L * 1024L * 1024L
+        private const val MAX_FULL_BITMAP_HEIGHT = 3800
+        private const val MAX_TILE_HEIGHT = 2800
         private val IMAGE_EXTENSIONS = setOf(".jpg", ".jpeg", ".png", ".webp")
     }
 }

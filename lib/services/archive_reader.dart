@@ -290,18 +290,69 @@ class ArchiveReader {
     );
   }
 
+  /// Returns exact `(width, height)` dimensions for all PDF pages so the
+  /// Drive-style continuous reader reserves exact heights before rendering
+  /// (eliminating scroll jumps and layout teleporting).
+  Future<List<({int width, int height})>> getPdfPageSizes(String pdfPath) async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>(
+        'getPdfPageSizes',
+        {'path': pdfPath},
+      );
+      if (raw == null) return const [];
+      return raw.whereType<Map>().map((m) {
+        final w = (m['w'] as num?)?.toInt() ?? 1000;
+        final h = (m['h'] as num?)?.toInt() ?? 1400;
+        return (width: w < 1 ? 1000 : w, height: h < 1 ? 1400 : h);
+      }).toList();
+    } on MissingPluginException {
+      return const [];
+    } on PlatformException {
+      return const [];
+    }
+  }
+
+  /// Renders a crisp vector-scaled vertical slice `[startY .. startY + height]`
+  /// of a tall PDF page at full [targetWidth] resolution (Drive PDF Viewer style).
+  Future<Uint8List?> renderPdfRegion({
+    required String pdfPath,
+    required int pageIndex,
+    int targetWidth = 1440,
+    required double startY,
+    required double height,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<Uint8List>(
+        'renderPdfRegion',
+        {
+          'path': pdfPath,
+          'pageIndex': pageIndex,
+          'targetWidth': targetWidth,
+          'startY': startY,
+          'height': height,
+        },
+      );
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   Future<Uint8List> _renderPdfPage(String pdfPath, int pageIndex) async {
     if (Platform.isAndroid) {
       try {
-        final pngBytes = await _channel.invokeMethod<Uint8List>(
+        final bytes = await _channel.invokeMethod<Uint8List>(
           'renderPdfPage',
           {
             'path': pdfPath,
             'pageIndex': pageIndex,
-            'maxDimension': AppConstants.maxRenderDimension,
+            'targetWidth': 1440,
           },
         );
-        if (pngBytes != null) return pngBytes;
+        if (bytes != null) return bytes;
       } on PlatformException catch (e) {
         throw ArchiveReadException(
           'رندر صفحه PDF ناموفق بود.',
