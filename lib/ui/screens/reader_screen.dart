@@ -4,6 +4,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
+import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 
@@ -17,6 +20,55 @@ import '../../services/processing_pipeline.dart';
 import '../../services/sidecar_repository.dart';
 import '../widgets/bubble_edit_sheet.dart';
 import '../widgets/bubble_overlay.dart';
+
+/// Immutable GPU camera state updated at 120Hz via [ValueNotifier] with ZERO
+/// full-tree `setState()` rebuilds or widget re-layouts.
+class _CameraState {
+  const _CameraState({
+    this.scale = 1.0,
+    this.docScrollY = 0.0,
+    this.panX = 0.0,
+    this.panY = 0.0,
+  });
+
+  final double scale;
+  final double docScrollY;
+  final double panX;
+  final double panY;
+
+  bool get isZoomed => scale > 1.03;
+
+  _CameraState copyWith({
+    double? scale,
+    double? docScrollY,
+    double? panX,
+    double? panY,
+  }) {
+    return _CameraState(
+      scale: scale ?? this.scale,
+      docScrollY: docScrollY ?? this.docScrollY,
+      panX: panX ?? this.panX,
+      panY: panY ?? this.panY,
+    );
+  }
+}
+
+/// Precomputed unscaled cumulative layout table for continuous vertical mode.
+class _VerticalLayout {
+  const _VerticalLayout({
+    required this.viewportWidth,
+    required this.gap,
+    required this.tops,
+    required this.heights,
+    required this.totalHeight,
+  });
+
+  final double viewportWidth;
+  final double gap;
+  final List<double> tops;
+  final List<double> heights;
+  final double totalHeight;
+}
 
 /// Exact aspect-ratio metadata for a page so vertical continuous scroll
 /// allocates exact layout heights BEFORE decoding (zero layout jumping!).
@@ -81,7 +133,7 @@ class ReaderScreen extends StatefulWidget {
 }
 
 class _ReaderScreenState extends State<ReaderScreen>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   List<String> _pageIds = const [];
   List<_PageSize> _pageSizes = const [];
   ComicSidecar? _sidecar;
@@ -104,42 +156,58 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool _cancelTranslation = false;
   String _statusText = '';
 
-  // Display caches
+  // Lean display caches (keeps GPU/RAM bounded even on 10-page stitched PDF strips)
+  static const int _maxCachedDisplayPages = 5;
   final Map<int, _DisplayPage> _displayPages = {};
   final Set<int> _loadingPages = {};
-  double _lastViewportWidth = 400.0;
+  final List<int> _preloadQueue = [];
+  bool _preloadActive = false;
 
-  // Lightweight notifier avoids rebuilding the full ReaderScreen tree while scrolling.
+  double _lastViewportWidth = 400.0;
+  double _lastViewportHeight = 800.0;
+  int? _pendingStartPage;
+  _VerticalLayout? _cachedVerticalLayout;
+
+  // Lightweight notifiers avoid rebuilding the full ReaderScreen tree during scroll/zoom!
   final ValueNotifier<int> _pageNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<_CameraState> _cameraNotifier =
+      ValueNotifier<_CameraState>(const _CameraState());
   Timer? _persistDebounce;
 
-  // Controllers
+  // Controllers & keys
   PageController? _pageController;
-  final ScrollController _verticalController = ScrollController();
-  final GlobalKey _verticalListKey = GlobalKey();
+  final GlobalKey _viewportKey = GlobalKey();
 
-  // Custom zero-conflict 2-finger pinch + continuous-scroll zoom engine
-  double _scale = 1.0;
-  Offset _pan = Offset.zero;
-  double _baseScale = 1.0;
-  Offset _basePan = Offset.zero;
+  // Zero-jump 120Hz GPU camera & inertial fling state
+  _CameraState _baseCam = const _CameraState();
   double _initialPinchDist = 0.0;
-  Offset _initialFocalPoint = Offset.zero;
-  double _initialVerticalContentY = 0.0;
-  double _animVerticalContentY = 0.0;
-  double _animVerticalFocalY = 0.0;
-  bool _animAffectsVerticalScroll = false;
-  double _lastViewportHeight = 800.0;
-  Offset _lastSinglePanPos = Offset.zero;
-  Offset _lastDoubleTapLocal = Offset.zero;
+  Offset _initialFocal = Offset.zero;
+  double _pinchDocX = 0.0;
+  double _pinchDocY = 0.0;
+  Offset _lastSinglePos = Offset.zero;
+  Offset _lastDoubleTapGlobal = Offset.zero;
   final Map<int, Offset> _activePointers = {};
   bool _didMultiTouch = false;
+  bool _didDragScroll = false;
+  double _dragDistance = 0.0;
+
+  VelocityTracker? _velocityTracker;
+  late final Ticker _flingTicker;
+  FrictionSimulation? _flingSimX;
+  FrictionSimulation? _flingSimY;
+  double _lastFlingX = 0.0;
+  double _lastFlingY = 0.0;
 
   late final AnimationController _zoomAnimController;
-  Animation<double>? _scaleAnim;
-  Animation<Offset>? _panAnim;
+  _CameraState _animFromCam = const _CameraState();
+  _CameraState _animToCam = const _CameraState();
+  double _animDocX = 0.0;
+  double _animDocY = 0.0;
+  Offset _animFocal = Offset.zero;
+  bool _animVerticalFocal = false;
 
-  bool get _isZoomed => _scale > 1.03;
+  double get _scale => _cameraNotifier.value.scale;
+  bool get _isZoomed => _cameraNotifier.value.isZoomed;
 
   String get _prettyTitle {
     return widget.item.title
@@ -152,43 +220,115 @@ class _ReaderScreenState extends State<ReaderScreen>
   void initState() {
     super.initState();
     _readingMode = widget.item.readingMode;
+    _flingTicker = createTicker(_onFlingTick);
     _zoomAnimController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
-    )..addListener(() {
-        final s = _scaleAnim;
-        final p = _panAnim;
-        if (s != null && p != null && mounted) {
-          final nextScale = s.value;
-          final nextPan = p.value;
-          final lockVertical = _animAffectsVerticalScroll &&
-              _readingMode == ReadingMode.verticalScroll &&
-              _verticalController.hasClients;
-          setState(() {
-            _scale = nextScale;
-            _pan = nextPan;
-          });
-          if (lockVertical) {
-            final targetOffset =
-                _animVerticalContentY * nextScale - _animVerticalFocalY;
-            _scheduleVerticalOffset(targetOffset, nextScale);
-          }
-        }
-      });
-    _verticalController.addListener(_handleVerticalScroll);
+    )..addListener(_onZoomAnimTick);
     _initReader();
   }
 
   @override
   void dispose() {
     _persistDebounce?.cancel();
-    _pageNotifier.dispose();
-    _verticalController.removeListener(_handleVerticalScroll);
+    _flingTicker.dispose();
     _zoomAnimController.dispose();
+    _pageNotifier.dispose();
+    _cameraNotifier.dispose();
     _pageController?.dispose();
-    _verticalController.dispose();
     widget.pipeline.clearCache();
     super.dispose();
+  }
+
+  void _stopFling() {
+    if (_flingTicker.isActive) {
+      _flingTicker.stop();
+    }
+    _flingSimX = null;
+    _flingSimY = null;
+  }
+
+  void _onFlingTick(Duration elapsed) {
+    final t = elapsed.inMicroseconds / 1e6;
+    final simY = _flingSimY;
+    final simX = _flingSimX;
+    if (simY == null && simX == null) {
+      _stopFling();
+      return;
+    }
+
+    final cam = _cameraNotifier.value;
+    var nextScrollY = cam.docScrollY;
+    var nextPanX = cam.panX;
+    var stillMoving = false;
+
+    if (simY != null) {
+      final pos = simY.x(t);
+      final deltaY = pos - _lastFlingY;
+      _lastFlingY = pos;
+      nextScrollY -= deltaY / math.max(0.1, cam.scale);
+      if (!simY.isDone(t)) stillMoving = true;
+    }
+    if (simX != null) {
+      final pos = simX.x(t);
+      final deltaX = pos - _lastFlingX;
+      _lastFlingX = pos;
+      nextPanX += deltaX;
+      if (!simX.isDone(t)) stillMoving = true;
+    }
+
+    final viewport = Size(_lastViewportWidth, _lastViewportHeight);
+    final clamped = _clampVerticalCamera(cam.scale, nextScrollY, nextPanX, viewport);
+    _applyCamera(clamped);
+
+    // Stop immediately if both axes hit bounds or friction settled.
+    final hitY = (clamped.docScrollY - cam.docScrollY).abs() < 0.01;
+    final hitX = (clamped.panX - cam.panX).abs() < 0.01;
+    if (!stillMoving || (hitY && hitX)) {
+      _stopFling();
+    }
+  }
+
+  void _onZoomAnimTick() {
+    if (!mounted) return;
+    final t = Curves.easeOutCubic.transform(_zoomAnimController.value);
+    final nextScale = ui.lerpDouble(_animFromCam.scale, _animToCam.scale, t)!;
+    final viewport = Size(_lastViewportWidth, _lastViewportHeight);
+
+    if (_readingMode == ReadingMode.verticalScroll && _animVerticalFocal) {
+      final halfW = viewport.width * 0.5;
+      final nextPanX = _animFocal.dx - halfW - (_animDocX - halfW) * nextScale;
+      final nextScrollY = _animDocY - _animFocal.dy / math.max(0.1, nextScale);
+      _applyCamera(
+        _clampVerticalCamera(nextScale, nextScrollY, nextPanX, viewport),
+      );
+    } else {
+      final nextPanX = ui.lerpDouble(_animFromCam.panX, _animToCam.panX, t)!;
+      final nextPanY = ui.lerpDouble(_animFromCam.panY, _animToCam.panY, t)!;
+      _applyCamera(
+        _CameraState(
+          scale: nextScale,
+          docScrollY: _cameraNotifier.value.docScrollY,
+          panX: nextPanX,
+          panY: nextPanY,
+        ),
+      );
+    }
+  }
+
+  void _applyCamera(_CameraState next) {
+    final prev = _cameraNotifier.value;
+    if (prev.scale == next.scale &&
+        prev.docScrollY == next.docScrollY &&
+        prev.panX == next.panX &&
+        prev.panY == next.panY) {
+      return;
+    }
+    _cameraNotifier.value = next;
+
+    if (_readingMode == ReadingMode.verticalScroll) {
+      _updateActivePageFromCamera(next);
+    }
   }
 
   void _scheduleDebouncedPersist() {
@@ -213,8 +353,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
 
       // Probe exact PDF page sizes up-front so vertical continuous scrolling
-      // allocates exact layout heights BEFORE rendering (zero scroll jumping!).
-      var pageSizes = List<_PageSize>.filled(pages.length, const _PageSize(1000, 1400));
+      // allocates exact layout heights BEFORE decoding (zero scroll jumping!).
+      var pageSizes =
+          List<_PageSize>.filled(pages.length, const _PageSize(1000, 1400));
       if (widget.item.format == ComicFormat.pdf) {
         final pdfSizes = await widget.archiveReader.getPdfPageSizes(
           widget.item.sourcePath,
@@ -236,27 +377,19 @@ class _ReaderScreenState extends State<ReaderScreen>
       _pageController?.dispose();
       _pageController = PageController(initialPage: startPage);
       _pageNotifier.value = startPage;
+      _pendingStartPage = startPage > 0 ? startPage : null;
 
       setState(() {
         _pageIds = pages;
         _pageSizes = pageSizes;
+        _cachedVerticalLayout = null;
         _sidecar = sidecar;
         _readingMode = sidecar.readingMode;
         _currentPage = startPage;
         _loading = false;
       });
 
-      unawaited(_ensurePageLoaded(startPage));
-      if (startPage + 1 < pages.length) {
-        unawaited(_ensurePageLoaded(startPage + 1));
-      }
-
-      // Jump cleanly to persisted start page in vertical mode once laid out.
-      if (!_readingMode.isHorizontal && startPage > 0) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _jumpToVerticalPage(startPage, animate: false);
-        });
-      }
+      _schedulePreload(startPage);
     } on ArchiveReadException catch (e) {
       setState(() {
         _loading = false;
@@ -272,96 +405,125 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   double get _pageGapPx => _showPageGaps ? 6.0 : 0.0;
 
-  double _estimatedHeightForPage(int index, double viewportWidth) {
-    final size = _displayPages[index]?.size ??
-        (index < _pageSizes.length
-            ? _pageSizes[index]
-            : const _PageSize(1000, 1400));
-    return viewportWidth / size.aspectRatio;
-  }
-
-  double _offsetForVerticalPage(
-    int targetIndex,
-    double viewportWidth, {
-    double scale = 1.0,
-  }) {
-    var offset = 0.0;
-    for (var i = 0; i < targetIndex && i < _pageIds.length; i++) {
-      offset += (_estimatedHeightForPage(i, viewportWidth) + _pageGapPx) * scale;
+  _VerticalLayout _getVerticalLayout(double viewportWidth) {
+    final cached = _cachedVerticalLayout;
+    final gap = _pageGapPx;
+    if (cached != null &&
+        (cached.viewportWidth - viewportWidth).abs() < 0.5 &&
+        cached.gap == gap &&
+        cached.heights.length == _pageIds.length) {
+      return cached;
     }
-    return offset;
-  }
 
-  double _totalScaledVerticalHeight(double viewportWidth, double scale) {
-    var total = 0.0;
-    for (var i = 0; i < _pageIds.length; i++) {
-      total += (_estimatedHeightForPage(i, viewportWidth) + _pageGapPx) * scale;
-    }
-    return total;
-  }
-
-  void _scheduleVerticalOffset(double targetOffset, double scale) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_verticalController.hasClients) return;
-      final estimatedMax = math.max(
-        0.0,
-        _totalScaledVerticalHeight(_lastViewportWidth, scale) - _lastViewportHeight,
-      );
-      final liveMax = math.max(_verticalController.position.maxScrollExtent, estimatedMax);
-      final clamped = targetOffset
-          .clamp(0.0, _verticalController.position.maxScrollExtent.clamp(0.0, liveMax));
-      if ((_verticalController.offset - clamped).abs() > 0.5) {
-        _verticalController.jumpTo(clamped);
-      }
-    });
-  }
-
-  void _handleVerticalScroll() {
-    if (_readingMode != ReadingMode.verticalScroll ||
-        !_verticalController.hasClients ||
-        _pageIds.isEmpty) {
-      return;
-    }
-    final scrollCenter =
-        _verticalController.offset + (_verticalController.position.viewportDimension * 0.35);
+    final tops = List<double>.filled(_pageIds.length, 0.0);
+    final heights = List<double>.filled(_pageIds.length, 0.0);
     var acc = 0.0;
-    var active = 0;
     for (var i = 0; i < _pageIds.length; i++) {
-      final h = (_estimatedHeightForPage(i, _lastViewportWidth) + _pageGapPx) * _scale;
-      if (scrollCenter < acc + h) {
+      final size = _displayPages[i]?.size ??
+          (i < _pageSizes.length
+              ? _pageSizes[i]
+              : const _PageSize(1000, 1400));
+      final h = viewportWidth / math.max(0.01, size.aspectRatio);
+      tops[i] = acc;
+      heights[i] = h;
+      acc += h + gap;
+    }
+
+    final layout = _VerticalLayout(
+      viewportWidth: viewportWidth,
+      gap: gap,
+      tops: tops,
+      heights: heights,
+      totalHeight: math.max(0.0, acc - gap),
+    );
+    _cachedVerticalLayout = layout;
+    return layout;
+  }
+
+  void _updateActivePageFromCamera(_CameraState cam) {
+    if (_pageIds.isEmpty) return;
+    final layout = _getVerticalLayout(_lastViewportWidth);
+    final focusDocY = cam.docScrollY + (_lastViewportHeight * 0.35) / cam.scale;
+    var active = 0;
+    for (var i = 0; i < layout.tops.length; i++) {
+      if (focusDocY < layout.tops[i] + layout.heights[i] + layout.gap) {
         active = i;
         break;
       }
-      acc += h;
       active = i;
     }
     if (active != _currentPage) {
       _currentPage = active;
       _pageNotifier.value = active;
       _scheduleDebouncedPersist();
+      _schedulePreload(active);
     }
   }
 
   void _jumpToVerticalPage(int index, {bool animate = true}) {
-    if (!_verticalController.hasClients) return;
-    final target = _offsetForVerticalPage(
-      index,
-      _lastViewportWidth,
-      scale: _scale,
-    ).clamp(0.0, _verticalController.position.maxScrollExtent);
-    if (animate) {
-      _verticalController.animateTo(
-        target,
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOutCubic,
-      );
-    } else {
-      _verticalController.jumpTo(target);
-    }
-    if (index != _currentPage) {
-      _currentPage = index;
-      _pageNotifier.value = index;
+    if (_pageIds.isEmpty) return;
+    _stopFling();
+    final safeIdx = index.clamp(0, _pageIds.length - 1);
+    final layout = _getVerticalLayout(_lastViewportWidth);
+    final cam = _cameraNotifier.value;
+    final viewport = Size(_lastViewportWidth, _lastViewportHeight);
+    final target = _clampVerticalCamera(
+      cam.scale,
+      layout.tops[safeIdx],
+      cam.panX,
+      viewport,
+    );
+
+    _applyCamera(target);
+    if (safeIdx != _currentPage) {
+      _currentPage = safeIdx;
+      _pageNotifier.value = safeIdx;
       _scheduleDebouncedPersist();
+    }
+    _schedulePreload(safeIdx);
+  }
+
+  /// Prioritized single-in-flight preload queue so fast scrolling ALWAYS renders
+  /// the visible page first without flooding the native PDF renderer thread!
+  void _schedulePreload(int centerIndex) {
+    if (_pageIds.isEmpty) return;
+    final maxAhead = math.min(2, widget.settings.lookaheadPages);
+    final wanted = <int>[centerIndex];
+    for (var d = 1; d <= maxAhead; d++) {
+      if (centerIndex + d < _pageIds.length) wanted.add(centerIndex + d);
+    }
+    if (centerIndex - 1 >= 0) wanted.add(centerIndex - 1);
+
+    _preloadQueue.removeWhere((p) => !wanted.contains(p));
+    for (final p in wanted) {
+      if (!_displayPages.containsKey(p) &&
+          !_loadingPages.contains(p) &&
+          !_preloadQueue.contains(p)) {
+        _preloadQueue.add(p);
+      }
+    }
+    // Sort by priority: visible page first, then closest ahead.
+    _preloadQueue.sort((a, b) {
+      if (a == centerIndex) return -1;
+      if (b == centerIndex) return 1;
+      return (a - centerIndex).abs().compareTo((b - centerIndex).abs());
+    });
+
+    if (!_preloadActive) {
+      unawaited(_drainPreloadQueue());
+    }
+  }
+
+  Future<void> _drainPreloadQueue() async {
+    _preloadActive = true;
+    try {
+      while (_preloadQueue.isNotEmpty && mounted) {
+        final next = _preloadQueue.removeAt(0);
+        if ((next - _currentPage).abs() > 3) continue;
+        await _ensurePageLoaded(next);
+      }
+    } finally {
+      _preloadActive = false;
     }
   }
 
@@ -387,19 +549,32 @@ class _ReaderScreenState extends State<ReaderScreen>
       }
 
       if (mounted && prepared != null) {
+        final oldSize = index < _pageSizes.length ? _pageSizes[index] : null;
+        final sizeChanged = oldSize == null ||
+            oldSize.width != prepared.size.width ||
+            oldSize.height != prepared.size.height;
+
         setState(() {
           _displayPages[index] = prepared!;
           if (index < _pageSizes.length) {
             _pageSizes[index] = prepared.size;
           }
-          // Bound memory while avoiding re-render thrashing on nearby pages.
-          if (_displayPages.length > 12) {
-            final stale = _displayPages.keys
-                .where((k) => (k - _currentPage).abs() > 5)
-                .toList();
-            for (final k in stale) {
-              _displayPages.remove(k);
+          if (sizeChanged) {
+            _cachedVerticalLayout = null;
+          }
+          // Lean LRU eviction keeps RAM/GPU smooth even on stitched 10-page PDF strips.
+          while (_displayPages.length > _maxCachedDisplayPages) {
+            int? furthestKey;
+            var furthestDist = -1;
+            for (final k in _displayPages.keys) {
+              final dist = (k - _currentPage).abs();
+              if (dist > furthestDist && k != index) {
+                furthestDist = dist;
+                furthestKey = k;
+              }
             }
+            if (furthestKey == null) break;
+            _displayPages.remove(furthestKey);
           }
         });
       }
@@ -411,13 +586,13 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   /// Renders PDF pages **Google Drive PDF Viewer style**:
-  /// full crisp `1440px` width using vector-scaled `renderPdfRegion` tiles so
-  /// even a 10-page stitched PDF strip stays crystal-clear at every zoom level!
+  /// crisp `1280px` width using vector-scaled `renderPdfRegion` tiles so even
+  /// 10-page stitched PDF strips stay sharp without exhausting GPU RAM!
   Future<_DisplayPage?> _loadPdfDisplayPage(int index) async {
     final size = index < _pageSizes.length
         ? _pageSizes[index]
         : const _PageSize(1000, 1400);
-    const targetWidth = 1440;
+    const targetWidth = 1280;
     final fullScaledH =
         ((size.height / math.max(1, size.width)) * targetWidth).round();
 
@@ -436,7 +611,7 @@ class _ReaderScreenState extends State<ReaderScreen>
 
     // Tall stitched PDF page: render crisp vector tiles of ~2000px each!
     const tileTargetH = 2000;
-    final numTiles = (fullScaledH / tileTargetH).ceil().clamp(2, 18);
+    final numTiles = (fullScaledH / tileTargetH).ceil().clamp(2, 16);
     final slices = <({Uint8List bytes, int height})>[];
     for (var t = 0; t < numTiles; t++) {
       final startFrac = t / numTiles;
@@ -578,14 +753,28 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   // -------------------- Zoom & Gesture Engine --------------------
 
-  Offset _clampPan(Offset candidate, double targetScale, Size viewport) {
+  _CameraState _clampVerticalCamera(
+    double scale,
+    double docScrollY,
+    double panX,
+    Size viewport,
+  ) {
+    final s = scale.clamp(1.0, 5.0);
+    final layout = _getVerticalLayout(viewport.width);
+    final maxPanX = viewport.width * (s - 1.0) * 0.5;
+    final visibleDocH = viewport.height / s;
+    final maxDocScrollY = math.max(0.0, layout.totalHeight - visibleDocH);
+    return _CameraState(
+      scale: s,
+      docScrollY: docScrollY.clamp(0.0, maxDocScrollY),
+      panX: s <= 1.001 ? 0.0 : panX.clamp(-maxPanX, maxPanX),
+      panY: 0.0,
+    );
+  }
+
+  Offset _clampHorizontalPan(Offset candidate, double targetScale, Size viewport) {
     if (targetScale <= 1.001) return Offset.zero;
     final maxX = viewport.width * (targetScale - 1.0) * 0.5;
-    // In continuous vertical mode, vertical panning is handled natively by
-    // ListView.builder so you can scroll straight through ALL pages while zoomed!
-    if (_readingMode == ReadingMode.verticalScroll) {
-      return Offset(candidate.dx.clamp(-maxX, maxX), 0.0);
-    }
     final maxY = viewport.height * (targetScale - 1.0) * 0.5;
     return Offset(
       candidate.dx.clamp(-maxX, maxX),
@@ -593,78 +782,90 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  void _animateZoom(
-    double targetScale,
-    Offset targetPan, {
-    double? verticalFocalY,
-  }) {
-    if (_readingMode == ReadingMode.verticalScroll &&
-        _verticalController.hasClients) {
-      final focalY = verticalFocalY ?? (_lastViewportHeight * 0.5);
-      _animVerticalFocalY = focalY;
-      _animVerticalContentY = (_verticalController.offset + focalY) / math.max(0.1, _scale);
-      _animAffectsVerticalScroll = true;
-    } else {
-      _animAffectsVerticalScroll = false;
+  Offset _globalToViewportLocal(Offset globalPos, Size viewport) {
+    final box = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) {
+      return Offset(viewport.width * 0.5, viewport.height * 0.5);
     }
+    return box.globalToLocal(globalPos);
+  }
 
-    _scaleAnim = Tween<double>(begin: _scale, end: targetScale).animate(
-      CurvedAnimation(parent: _zoomAnimController, curve: Curves.easeOutCubic),
-    );
-    _panAnim = Tween<Offset>(begin: _pan, end: targetPan).animate(
-      CurvedAnimation(parent: _zoomAnimController, curve: Curves.easeOutCubic),
-    );
+  void _animateZoom(
+    double targetScale, {
+    Offset? focalViewportPos,
+  }) {
+    _stopFling();
+    final viewport = Size(_lastViewportWidth, _lastViewportHeight);
+    final cam = _cameraNotifier.value;
+    final clampedScale = targetScale.clamp(1.0, 5.0);
+    final focal = focalViewportPos ??
+        Offset(viewport.width * 0.5, viewport.height * 0.5);
+
+    _animFromCam = cam;
+    if (_readingMode == ReadingMode.verticalScroll) {
+      final halfW = viewport.width * 0.5;
+      _animDocX = (focal.dx - halfW - cam.panX) / math.max(0.1, cam.scale) + halfW;
+      _animDocY = cam.docScrollY + focal.dy / math.max(0.1, cam.scale);
+      _animFocal = focal;
+      _animVerticalFocal = true;
+      _animToCam = _CameraState(scale: clampedScale);
+    } else {
+      _animVerticalFocal = false;
+      final center = Offset(viewport.width * 0.5, viewport.height * 0.5);
+      final delta = focal - center;
+      final nextPan = clampedScale <= 1.01
+          ? Offset.zero
+          : _clampHorizontalPan(-delta * (clampedScale - 1.0), clampedScale, viewport);
+      _animToCam = _CameraState(
+        scale: clampedScale,
+        docScrollY: cam.docScrollY,
+        panX: nextPan.dx,
+        panY: nextPan.dy,
+      );
+    }
     _zoomAnimController.forward(from: 0);
   }
 
-  void _resetZoom() => _animateZoom(1.0, Offset.zero);
+  void _resetZoom() => _animateZoom(1.0);
 
   void _setQuickZoom(double targetScale, Size viewport) {
-    if (targetScale <= 1.02) {
-      _resetZoom();
-      return;
-    }
-    _animateZoom(targetScale.clamp(1.0, 5.0), Offset.zero);
+    _animateZoom(targetScale <= 1.02 ? 1.0 : targetScale);
   }
 
   void _handleDoubleTapZoom(Size viewport) {
+    final focal = _globalToViewportLocal(_lastDoubleTapGlobal, viewport);
     if (_scale > 1.2) {
-      _resetZoom();
+      _animateZoom(1.0, focalViewportPos: focal);
       return;
     }
-    const targetScale = 2.5;
-    final center = Offset(viewport.width * 0.5, viewport.height * 0.5);
-    final delta = _lastDoubleTapLocal - center;
-    final targetPan =
-        _clampPan(-delta * (targetScale - 1.0), targetScale, viewport);
-    _animateZoom(
-      targetScale,
-      targetPan,
-      verticalFocalY: _lastDoubleTapLocal.dy,
-    );
+    _animateZoom(2.5, focalViewportPos: focal);
   }
 
   void _onPointerDown(PointerDownEvent event, Size viewport) {
     if (_eraserMode) return;
+    _stopFling();
     _activePointers[event.pointer] = event.localPosition;
     if (_activePointers.length == 1) {
       _didMultiTouch = false;
-      _lastSinglePanPos = event.localPosition;
+      _didDragScroll = false;
+      _dragDistance = 0.0;
+      _lastSinglePos = event.localPosition;
+      _velocityTracker = VelocityTracker.withKind(PointerDeviceKind.touch)
+        ..addPosition(event.timeStamp, event.localPosition);
     } else if (_activePointers.length == 2) {
       _didMultiTouch = true;
+      _didDragScroll = true;
+      _velocityTracker = null;
+      _zoomAnimController.stop();
       final pts = _activePointers.values.toList();
       _initialPinchDist = math.max(12.0, (pts[0] - pts[1]).distance);
-      _initialFocalPoint = (pts[0] + pts[1]) * 0.5;
-      _baseScale = _scale;
-      _basePan = _pan;
-      if (_readingMode == ReadingMode.verticalScroll &&
-          _verticalController.hasClients) {
-        _initialVerticalContentY =
-            (_verticalController.offset + _initialFocalPoint.dy) /
-                math.max(0.1, _baseScale);
-      }
-      _zoomAnimController.stop();
-      _animAffectsVerticalScroll = false;
+      _initialFocal = (pts[0] + pts[1]) * 0.5;
+      _baseCam = _cameraNotifier.value;
+      final halfW = viewport.width * 0.5;
+      _pinchDocX =
+          (_initialFocal.dx - halfW - _baseCam.panX) / math.max(0.1, _baseCam.scale) +
+              halfW;
+      _pinchDocY = _baseCam.docScrollY + _initialFocal.dy / math.max(0.1, _baseCam.scale);
     }
   }
 
@@ -677,76 +878,111 @@ class _ReaderScreenState extends State<ReaderScreen>
       final currDist = math.max(12.0, (pts[0] - pts[1]).distance);
       final currFocal = (pts[0] + pts[1]) * 0.5;
       final nextScale =
-          (_baseScale * (currDist / _initialPinchDist)).clamp(1.0, 5.0);
+          (_baseCam.scale * (currDist / _initialPinchDist)).clamp(1.0, 5.0);
 
-      final center = Offset(viewport.width * 0.5, viewport.height * 0.5);
-      final focalDelta = currFocal - _initialFocalPoint;
-      final scaleRatio = nextScale / math.max(0.1, _baseScale);
-      final baseOffsetFromCenter = _initialFocalPoint - center;
-      final rawPan = (_basePan - baseOffsetFromCenter) * scaleRatio +
-          baseOffsetFromCenter +
-          focalDelta;
-
-      final clampedPan = _clampPan(rawPan, nextScale, viewport);
-      setState(() {
-        _scale = nextScale;
-        _pan = clampedPan;
-      });
-
-      if (_readingMode == ReadingMode.verticalScroll &&
-          _verticalController.hasClients) {
-        final targetOffset = _initialVerticalContentY * nextScale - currFocal.dy;
-        _scheduleVerticalOffset(targetOffset, nextScale);
-      }
-    } else if (_isZoomed && !_didMultiTouch) {
-      final delta = event.localPosition - _lastSinglePanPos;
-      _lastSinglePanPos = event.localPosition;
       if (_readingMode == ReadingMode.verticalScroll) {
-        // Horizontal pan only; ListView.builder scrolls vertically seamlessly across ALL pages!
-        if (delta.dx.abs() > 0.25) {
-          final nextPan = _clampPan(
-            Offset(_pan.dx + delta.dx, 0.0),
-            _scale,
-            viewport,
-          );
-          if (nextPan.dx != _pan.dx) {
-            setState(() => _pan = nextPan);
-          }
-        }
+        final halfW = viewport.width * 0.5;
+        final rawPanX = currFocal.dx - halfW - (_pinchDocX - halfW) * nextScale;
+        final rawScrollY = _pinchDocY - currFocal.dy / math.max(0.1, nextScale);
+        _applyCamera(
+          _clampVerticalCamera(nextScale, rawScrollY, rawPanX, viewport),
+        );
       } else {
-        setState(() {
-          _pan = _clampPan(_pan + delta, _scale, viewport);
-        });
+        final center = Offset(viewport.width * 0.5, viewport.height * 0.5);
+        final focalDelta = currFocal - _initialFocal;
+        final scaleRatio = nextScale / math.max(0.1, _baseCam.scale);
+        final baseOffsetFromCenter = _initialFocal - center;
+        final basePan = Offset(_baseCam.panX, _baseCam.panY);
+        final rawPan = (basePan - baseOffsetFromCenter) * scaleRatio +
+            baseOffsetFromCenter +
+            focalDelta;
+        final clamped = _clampHorizontalPan(rawPan, nextScale, viewport);
+        _applyCamera(
+          _CameraState(
+            scale: nextScale,
+            panX: clamped.dx,
+            panY: clamped.dy,
+          ),
+        );
       }
+      return;
+    }
+
+    if (_didMultiTouch) return;
+
+    final delta = event.localPosition - _lastSinglePos;
+    _lastSinglePos = event.localPosition;
+    _dragDistance += delta.distance;
+    if (_dragDistance > 6.0) _didDragScroll = true;
+
+    _velocityTracker?.addPosition(event.timeStamp, event.localPosition);
+
+    final cam = _cameraNotifier.value;
+    if (_readingMode == ReadingMode.verticalScroll) {
+      // Silky 2D continuous scroll + horizontal pan at ANY zoom level (1.0x–5.0x)!
+      final nextScrollY = cam.docScrollY - delta.dy / math.max(0.1, cam.scale);
+      final nextPanX = cam.isZoomed ? cam.panX + delta.dx : 0.0;
+      _applyCamera(
+        _clampVerticalCamera(cam.scale, nextScrollY, nextPanX, viewport),
+      );
+    } else if (cam.isZoomed) {
+      final clamped = _clampHorizontalPan(
+        Offset(cam.panX + delta.dx, cam.panY + delta.dy),
+        cam.scale,
+        viewport,
+      );
+      _applyCamera(cam.copyWith(panX: clamped.dx, panY: clamped.dy));
     }
   }
 
   void _onPointerUp(PointerEvent event) {
+    final wasSingle = _activePointers.length == 1;
     _activePointers.remove(event.pointer);
     if (_activePointers.length == 1) {
-      _lastSinglePanPos = _activePointers.values.first;
-    } else if (_activePointers.isEmpty) {
-      _didMultiTouch = false;
-      if (_scale < 1.05) {
-        final hadVertical = _readingMode == ReadingMode.verticalScroll &&
-            _verticalController.hasClients;
-        final prevOffset = hadVertical ? _verticalController.offset : 0.0;
-        final prevScale = _scale;
-        setState(() {
-          _scale = 1.0;
-          _pan = Offset.zero;
-        });
-        if (hadVertical && (prevScale - 1.0).abs() > 0.005) {
-          final anchor = _lastViewportHeight * 0.5;
-          final contentY = (prevOffset + anchor) / math.max(0.1, prevScale);
-          _scheduleVerticalOffset(contentY - anchor, 1.0);
+      _lastSinglePos = _activePointers.values.first;
+      return;
+    }
+    if (_activePointers.isNotEmpty) return;
+
+    final hadMulti = _didMultiTouch;
+    _didMultiTouch = false;
+
+    final cam = _cameraNotifier.value;
+    if (cam.scale < 1.05 && cam.scale > 1.0) {
+      final viewport = Size(_lastViewportWidth, _lastViewportHeight);
+      if (_readingMode == ReadingMode.verticalScroll) {
+        final anchorY = viewport.height * 0.5;
+        final docY = cam.docScrollY + anchorY / math.max(0.1, cam.scale);
+        _applyCamera(_clampVerticalCamera(1.0, docY - anchorY, 0.0, viewport));
+      } else {
+        _applyCamera(const _CameraState());
+      }
+    }
+
+    // Launch smooth inertial fling after single-finger swipe in vertical mode.
+    if (wasSingle &&
+        !hadMulti &&
+        _didDragScroll &&
+        _readingMode == ReadingMode.verticalScroll &&
+        _velocityTracker != null) {
+      final velocity = _velocityTracker!.getVelocity().pixelsPerSecond;
+      final vy = velocity.dy;
+      final vx = cam.isZoomed ? velocity.dx : 0.0;
+      if (vy.abs() > 85 || vx.abs() > 85) {
+        _flingSimY = vy.abs() > 85 ? FrictionSimulation(0.135, 0.0, vy) : null;
+        _flingSimX = vx.abs() > 85 ? FrictionSimulation(0.135, 0.0, vx) : null;
+        _lastFlingX = 0.0;
+        _lastFlingY = 0.0;
+        if (!_flingTicker.isActive) {
+          _flingTicker.start();
         }
       }
     }
+    _velocityTracker = null;
   }
 
   void _handlePageTap(TapUpDetails details, double viewportWidth) {
-    if (_eraserMode || _didMultiTouch) return;
+    if (_eraserMode || _didMultiTouch || _didDragScroll) return;
     if (!_readingMode.isHorizontal || _isZoomed || viewportWidth <= 0) {
       setState(() => _showControls = !_showControls);
       return;
@@ -1527,11 +1763,29 @@ class _ReaderScreenState extends State<ReaderScreen>
                       _lastViewportWidth = viewport.width;
                       _lastViewportHeight = viewport.height;
 
+                      if (_pendingStartPage != null &&
+                          _readingMode == ReadingMode.verticalScroll &&
+                          _pageIds.isNotEmpty) {
+                        final startIdx =
+                            _pendingStartPage!.clamp(0, _pageIds.length - 1);
+                        _pendingStartPage = null;
+                        final layout = _getVerticalLayout(viewport.width);
+                        final initialCam = _clampVerticalCamera(
+                          1.0,
+                          layout.tops[startIdx],
+                          0.0,
+                          viewport,
+                        );
+                        _cameraNotifier.value = initialCam;
+                      }
+
                       return Stack(
                         children: [
-                          // Reader surface with raw 2-finger pinch + continuous zoomed scroll
+                          // Reader surface with raw 2-finger pinch + 120Hz GPU continuous zoomed scroll
                           Positioned.fill(
                             child: Listener(
+                              key: _viewportKey,
+                              behavior: HitTestBehavior.translucent,
                               onPointerDown: (e) => _onPointerDown(e, viewport),
                               onPointerMove: (e) => _onPointerMove(e, viewport),
                               onPointerUp: _onPointerUp,
@@ -1539,14 +1793,33 @@ class _ReaderScreenState extends State<ReaderScreen>
                               child: ClipRect(
                                 child: _readingMode == ReadingMode.verticalScroll
                                     ? _buildVerticalReader(preset, viewport)
-                                    : Transform(
-                                        alignment: Alignment.center,
-                                        transform: (_scale <= 1.001 && _pan == Offset.zero)
-                                            ? Matrix4.identity()
-                                            : (Matrix4.identity()
-                                              ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
-                                              ..scaleByDouble(_scale, _scale, 1.0, 1.0)),
-                                        child: _buildHorizontalReader(preset, viewport),
+                                    : ValueListenableBuilder<_CameraState>(
+                                        valueListenable: _cameraNotifier,
+                                        builder: (_, cam, child) => Transform(
+                                          alignment: Alignment.center,
+                                          transform: (cam.scale <= 1.001 &&
+                                                  cam.panX == 0 &&
+                                                  cam.panY == 0)
+                                              ? Matrix4.identity()
+                                              : (Matrix4.identity()
+                                                ..translateByDouble(
+                                                  cam.panX,
+                                                  cam.panY,
+                                                  0.0,
+                                                  1.0,
+                                                )
+                                                ..scaleByDouble(
+                                                  cam.scale,
+                                                  cam.scale,
+                                                  1.0,
+                                                  1.0,
+                                                )),
+                                          child: child,
+                                        ),
+                                        child: _buildHorizontalReader(
+                                          preset,
+                                          viewport,
+                                        ),
                                       ),
                               ),
                             ),
@@ -1597,34 +1870,39 @@ class _ReaderScreenState extends State<ReaderScreen>
                             ),
                           ),
 
-                          // Zoom indicator pill (only when zoomed)
-                          if (_isZoomed)
-                            Positioned(
-                              top: _showControls ? 74 : 14,
-                              left: 14,
-                              child: GestureDetector(
-                                onTap: _resetZoom,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: preset.primary.withValues(alpha: 0.90),
-                                    borderRadius: BorderRadius.circular(20),
-                                  ),
-                                  child: Text(
-                                    '${(_scale * 100).round()}% · ↺',
-                                    textDirection: TextDirection.ltr,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: preset.onPrimary,
+                          // Zoom indicator pill (updates via ValueListenableBuilder, zero rebuilds!)
+                          ValueListenableBuilder<_CameraState>(
+                            valueListenable: _cameraNotifier,
+                            builder: (_, cam, _) {
+                              if (!cam.isZoomed) return const SizedBox.shrink();
+                              return Positioned(
+                                top: _showControls ? 74 : 14,
+                                left: 14,
+                                child: GestureDetector(
+                                  onTap: _resetZoom,
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: preset.primary.withValues(alpha: 0.90),
+                                      borderRadius: BorderRadius.circular(20),
+                                    ),
+                                    child: Text(
+                                      '${(cam.scale * 100).round()}% · ↺',
+                                      textDirection: TextDirection.ltr,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: preset.onPrimary,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ),
+                              );
+                            },
+                          ),
 
                           // Floating glass-dark top bar
                           AnimatedPositioned(
@@ -1724,76 +2002,94 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Widget _buildVerticalReader(AppThemePreset preset, Size viewport) {
-    final scaledW = viewport.width * _scale;
-    final gapH = _pageGapPx * _scale;
+    final layout = _getVerticalLayout(viewport.width);
+    const bufferDocY = 260.0;
 
-    return ListView.builder(
-      key: _verticalListKey,
-      controller: _verticalController,
-      // Stay smoothly scrollable across ALL pages even while zoomed!
-      // Only lock during active 2-finger pinch or eraser drawing.
-      physics: (_eraserMode || _activePointers.length >= 2)
-          ? const NeverScrollableScrollPhysics()
-          : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-      itemCount: _pageIds.length,
-      itemBuilder: (context, index) {
-        unawaited(_ensurePageLoaded(index));
-        final pageH = _estimatedHeightForPage(index, viewport.width) * _scale;
-        final pageCanvas = _buildPageCanvas(
-          index,
-          preset,
-          viewport: Size(scaledW, viewport.height),
-          fitWidth: true,
-        );
+    return ValueListenableBuilder<_CameraState>(
+      valueListenable: _cameraNotifier,
+      builder: (context, cam, _) {
+        final visTop = cam.docScrollY - bufferDocY;
+        final visBot = cam.docScrollY + (viewport.height / math.max(0.1, cam.scale)) + bufferDocY;
+        final screenLeftX = cam.panX - viewport.width * (cam.scale - 1.0) * 0.5;
+        final scaledW = viewport.width * cam.scale;
 
-        return SizedBox(
-          height: pageH + gapH,
-          child: Align(
-            alignment: Alignment.topCenter,
-            child: Transform.translate(
-              offset: Offset(_pan.dx, 0),
-              child: OverflowBox(
-                minWidth: scaledW,
-                maxWidth: scaledW,
-                minHeight: pageH,
-                maxHeight: pageH,
-                alignment: Alignment.topCenter,
-                child: pageCanvas,
+        final children = <Widget>[];
+        for (var i = 0; i < layout.tops.length; i++) {
+          final topDoc = layout.tops[i];
+          final heightDoc = layout.heights[i];
+          final botDoc = topDoc + heightDoc;
+          if (botDoc < visTop || topDoc > visBot) continue;
+
+          final screenTopY = (topDoc - cam.docScrollY) * cam.scale;
+          final scaledH = heightDoc * cam.scale;
+
+          children.add(
+            Positioned(
+              key: ValueKey('vpage_$i'),
+              left: screenLeftX,
+              top: screenTopY,
+              width: scaledW,
+              height: scaledH,
+              child: FittedBox(
+                fit: BoxFit.fill,
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: viewport.width,
+                  height: heightDoc,
+                  child: _buildPageCanvas(
+                    i,
+                    preset,
+                    viewport: viewport,
+                    fitWidth: true,
+                  ),
+                ),
               ),
             ),
-          ),
+          );
+        }
+
+        return Stack(
+          clipBehavior: Clip.hardEdge,
+          children: children,
         );
       },
     );
   }
 
   Widget _buildHorizontalReader(AppThemePreset preset, Size viewport) {
-    return PageView.builder(
-      controller: _pageController,
-      reverse: _readingMode == ReadingMode.horizontalRtl,
-      physics: (_eraserMode || _isZoomed || _activePointers.length >= 2)
-          ? const NeverScrollableScrollPhysics()
-          : const PageScrollPhysics(),
-      itemCount: _pageIds.length,
-      onPageChanged: _onHorizontalPageChanged,
-      itemBuilder: (context, index) {
-        unawaited(_ensurePageLoaded(index));
-        final display = _displayPages[index];
-        final isTall = display?.isTallStrip ?? false;
-        final content = _buildPageCanvas(
-          index,
-          preset,
-          viewport: viewport,
-          fitWidth: isTall,
+    return ValueListenableBuilder<_CameraState>(
+      valueListenable: _cameraNotifier,
+      builder: (context, cam, _) {
+        final lockScroll =
+            _eraserMode || cam.isZoomed || _activePointers.length >= 2;
+        return PageView.builder(
+          controller: _pageController,
+          reverse: _readingMode == ReadingMode.horizontalRtl,
+          physics: lockScroll
+              ? const NeverScrollableScrollPhysics()
+              : const PageScrollPhysics(),
+          itemCount: _pageIds.length,
+          onPageChanged: _onHorizontalPageChanged,
+          itemBuilder: (context, index) {
+            _schedulePreload(index);
+            final display = _displayPages[index];
+            final isTall = display?.isTallStrip ?? false;
+            final content = _buildPageCanvas(
+              index,
+              preset,
+              viewport: viewport,
+              fitWidth: isTall,
+            );
+            return isTall
+                ? SingleChildScrollView(
+                    physics: lockScroll
+                        ? const NeverScrollableScrollPhysics()
+                        : const BouncingScrollPhysics(),
+                    child: content,
+                  )
+                : Center(child: content);
+          },
         );
-        return isTall
-            ? SingleChildScrollView(
-                physics: (_eraserMode || _isZoomed || _activePointers.length >= 2)
-                    ? const NeverScrollableScrollPhysics()
-                    : const BouncingScrollPhysics(),
-                child: content,
-              )
-            : Center(child: content);
       },
     );
   }
@@ -1811,58 +2107,59 @@ class _ReaderScreenState extends State<ReaderScreen>
         : const _PageSize(1000, 1400);
     final size = display?.size ?? fallbackSize;
 
-    // Exact AspectRatio container reserved immediately + RepaintBoundary so
-    // scrolling moves cached GPU textures cleanly at 120Hz without re-rasterizing!
-    final content = RepaintBoundary(
-      child: AspectRatio(
-        aspectRatio: size.aspectRatio,
-        child: display == null
-            ? ColoredBox(
-                color: preset.surface,
-                child: Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      CircularProgressIndicator(
-                        color: preset.primary,
-                        strokeWidth: 2,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'صفحه ${index + 1}',
-                        style: TextStyle(fontSize: 12, color: preset.textSecondary),
-                      ),
-                    ],
-                  ),
-                ),
-              )
-            : Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (display.slices.length == 1)
-                    Image.memory(
-                      display.slices.first.bytes,
-                      fit: BoxFit.fill,
-                      filterQuality: FilterQuality.medium,
-                      gaplessPlayback: true,
-                    )
-                  else
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        for (final slice in display.slices)
-                          Expanded(
-                            flex: slice.height,
-                            child: Image.memory(
-                              slice.bytes,
-                              fit: BoxFit.fill,
-                              filterQuality: FilterQuality.medium,
-                              gaplessPlayback: true,
-                            ),
-                          ),
-                      ],
+    // Separate RepaintBoundaries for image texture & BubbleOverlay so zooming
+    // and scrolling reuse cached GPU textures at 120Hz with zero re-rasterizing!
+    final content = AspectRatio(
+      aspectRatio: size.aspectRatio,
+      child: display == null
+          ? ColoredBox(
+              color: preset.surface,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(
+                      color: preset.primary,
+                      strokeWidth: 2,
                     ),
-                  Positioned.fill(
+                    const SizedBox(height: 8),
+                    Text(
+                      'صفحه ${index + 1}',
+                      style: TextStyle(fontSize: 12, color: preset.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                RepaintBoundary(
+                  child: display.slices.length == 1
+                      ? Image.memory(
+                          display.slices.first.bytes,
+                          fit: BoxFit.fill,
+                          filterQuality: FilterQuality.medium,
+                          gaplessPlayback: true,
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (final slice in display.slices)
+                              Expanded(
+                                flex: slice.height,
+                                child: Image.memory(
+                                  slice.bytes,
+                                  fit: BoxFit.fill,
+                                  filterQuality: FilterQuality.medium,
+                                  gaplessPlayback: true,
+                                ),
+                              ),
+                          ],
+                        ),
+                ),
+                Positioned.fill(
+                  child: RepaintBoundary(
                     child: BubbleOverlay(
                       pageData: pageData,
                       showTranslation: _showTranslation,
@@ -1873,15 +2170,15 @@ class _ReaderScreenState extends State<ReaderScreen>
                       onEraserStroke: (stroke) => _addEraserStroke(index, stroke),
                     ),
                   ),
-                ],
-              ),
-      ),
+                ),
+              ],
+            ),
     );
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapUp: (details) => _handlePageTap(details, viewport.width),
-      onDoubleTapDown: (details) => _lastDoubleTapLocal = details.localPosition,
+      onDoubleTapDown: (details) => _lastDoubleTapGlobal = details.globalPosition,
       onDoubleTap: _eraserMode ? null : () => _handleDoubleTapZoom(viewport),
       child: fitWidth ? SizedBox(width: viewport.width, child: content) : content,
     );
