@@ -90,7 +90,23 @@ android {
         }
     }
 
+    androidResources {
+        // Strip unused library translations (keep only Persian and English).
+        localeFilters += listOf("fa", "en")
+    }
+
     packaging {
+        jniLibs {
+            // Compress native .so libs (ONNX Runtime, Flutter, ML Kit) inside the APK
+            // to cut download size significantly without removing offline features.
+            useLegacyPackaging = true
+            // Safety net matching --split-per-abi (avoids conflict with splits.abi).
+            excludes += setOf(
+                "lib/armeabi-v7a/**",
+                "lib/x86/**",
+                "lib/x86_64/**",
+            )
+        }
         resources {
             excludes += setOf(
                 "/META-INF/{AL2.0,LGPL2.1}",
