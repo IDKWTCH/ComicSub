@@ -567,12 +567,66 @@ class ComicLibraryItem {
   }
 }
 
+/// Rate-limit pacing profile for Gemini API chapter translation.
+enum TranslationPacingPreset {
+  safeFree(
+    'safe_free',
+    'رایگان / امن',
+    '۲۸ حباب در بسته • ۶.۵ ثانیه فاصله',
+    maxBubbles: 28,
+    maxChars: 3400,
+    delayMs: 6500,
+  ),
+  balanced(
+    'balanced',
+    'متعادل (پیشنهادی)',
+    '۳۲ حباب در بسته • ۴.۵ ثانیه فاصله',
+    maxBubbles: 32,
+    maxChars: 4000,
+    delayMs: 4500,
+  ),
+  fastPaid(
+    'fast_paid',
+    'سریع (کلید پولی)',
+    '۴۵ حباب در بسته • ۱.۲ ثانیه فاصله',
+    maxBubbles: 45,
+    maxChars: 5500,
+    delayMs: 1200,
+  );
+
+  const TranslationPacingPreset(
+    this.id,
+    this.labelFa,
+    this.subtitleFa, {
+    required this.maxBubbles,
+    required this.maxChars,
+    required this.delayMs,
+  });
+
+  final String id;
+  final String labelFa;
+  final String subtitleFa;
+  final int maxBubbles;
+  final int maxChars;
+  final int delayMs;
+
+  Duration get delay => Duration(milliseconds: delayMs);
+
+  static TranslationPacingPreset fromId(String? id) {
+    for (final p in values) {
+      if (p.id == id) return p;
+    }
+    return TranslationPacingPreset.balanced;
+  }
+}
+
 /// Non-secret user preferences persisted locally (API key is stored separately
 /// in Android Keystore AES-256-GCM).
 class AppSettings {
   const AppSettings({
     this.themeId = 'obsidian_amber',
     this.geminiModel = AppConstants.defaultGeminiModel,
+    this.translationPacing = TranslationPacingPreset.balanced,
     this.confidenceThreshold = AppConstants.defaultConfidenceThreshold,
     this.iouThreshold = AppConstants.defaultIouThreshold,
     this.lookaheadPages = AppConstants.defaultLookaheadPages,
@@ -583,6 +637,7 @@ class AppSettings {
 
   final String themeId;
   final String geminiModel;
+  final TranslationPacingPreset translationPacing;
   final double confidenceThreshold;
   final double iouThreshold;
   final int lookaheadPages;
@@ -593,6 +648,7 @@ class AppSettings {
   AppSettings copyWith({
     String? themeId,
     String? geminiModel,
+    TranslationPacingPreset? translationPacing,
     double? confidenceThreshold,
     double? iouThreshold,
     int? lookaheadPages,
@@ -603,6 +659,7 @@ class AppSettings {
     return AppSettings(
       themeId: themeId ?? this.themeId,
       geminiModel: geminiModel ?? this.geminiModel,
+      translationPacing: translationPacing ?? this.translationPacing,
       confidenceThreshold: confidenceThreshold ?? this.confidenceThreshold,
       iouThreshold: iouThreshold ?? this.iouThreshold,
       lookaheadPages: lookaheadPages ?? this.lookaheadPages,
@@ -615,6 +672,7 @@ class AppSettings {
   Map<String, dynamic> toJson() => {
         'themeId': themeId,
         'geminiModel': geminiModel,
+        'translationPacing': translationPacing.id,
         'confidenceThreshold': confidenceThreshold,
         'iouThreshold': iouThreshold,
         'lookaheadPages': lookaheadPages,
@@ -628,6 +686,9 @@ class AppSettings {
       themeId: (json['themeId'] as String?) ?? 'obsidian_amber',
       geminiModel:
           (json['geminiModel'] as String?) ?? AppConstants.defaultGeminiModel,
+      translationPacing: TranslationPacingPreset.fromId(
+        json['translationPacing'] as String?,
+      ),
       confidenceThreshold: ((json['confidenceThreshold'] as num?)?.toDouble() ??
               AppConstants.defaultConfidenceThreshold)
           .clamp(0.10, 0.90),

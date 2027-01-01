@@ -99,6 +99,8 @@ class _ReaderScreenState extends State<ReaderScreen>
   double _dimOverlay = 0.0; // Night-reading dimming (0.0 .. 0.60)
   double _eraserRadius = 0.025;
   bool _isProcessing = false;
+  bool _isTranslating = false;
+  bool _cancelTranslation = false;
   String _statusText = '';
 
   // Display caches
@@ -734,7 +736,10 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  Future<void> _scanAndTranslateChapter({bool retryFailedOnly = false}) async {
+  Future<void> _scanAndTranslateChapter({
+    bool retryFailedOnly = false,
+    bool forceRetranslate = false,
+  }) async {
     final sidecar = _sidecar;
     if (sidecar == null || _isProcessing) return;
 
@@ -746,6 +751,8 @@ class _ReaderScreenState extends State<ReaderScreen>
 
     setState(() {
       _isProcessing = true;
+      _isTranslating = false;
+      _cancelTranslation = false;
       _statusText = retryFailedOnly
           ? 'در حال تلاش مجدد برای بالون‌های ناموفق...'
           : 'در حال استخراج متن صفحات روی دستگاه...';
@@ -781,66 +788,105 @@ class _ReaderScreenState extends State<ReaderScreen>
 
       final targets = workingSidecar.allBubbles.where((b) {
         if (b.originalText.trim().isEmpty) return false;
-        return retryFailedOnly ? b.translationFailed : true;
+        if (retryFailedOnly) return b.translationFailed;
+        if (forceRetranslate) return true;
+        // Skip already-translated bubbles so re-running continues cleanly without wasting quota.
+        return b.translatedText.trim().isEmpty || b.translationFailed;
       }).toList();
 
       if (targets.isEmpty) {
         _showSnack(
           retryFailedOnly
               ? 'مورد ناموفقی برای تلاش مجدد وجود ندارد.'
-              : 'متن انگلیسی قابل ترجمه‌ای پیدا نشد. اسکن صفحه را بزنید.',
+              : 'همه بالون‌ها قبلاً ترجمه شده‌اند! (برای بازنویسی از تنظیمات ریدر «ترجمه مجدد کل چپتر» را بزنید.)',
         );
         return;
       }
 
+      final pacing = widget.settings.translationPacing;
       if (mounted) {
         setState(() {
-          _statusText = 'در حال ترجمه یکپارچه ${targets.length} بالون با Gemini...';
+          _isTranslating = true;
+          _statusText =
+              'آماده‌سازی ${targets.length} بالون (حذف تکرارها و بسته‌بندی بهینه)...';
         });
+      }
+
+      Future<void> persistBatch(
+        Map<String, String> batchTranslations,
+        List<String> batchFailedIds,
+      ) async {
+        final failedSet = batchFailedIds.toSet();
+        final updatedPages = <int, ComicPageData>{};
+        for (final entry in workingSidecar.pages.entries) {
+          var changed = false;
+          final newBubbles = entry.value.bubbles.map((b) {
+            final translated = batchTranslations[b.id];
+            if (translated != null) {
+              changed = true;
+              return b.copyWith(
+                translatedText: translated,
+                translationFailed: false,
+              );
+            }
+            if (failedSet.contains(b.id) && !b.translationFailed) {
+              changed = true;
+              return b.copyWith(translationFailed: true);
+            }
+            return b;
+          }).toList();
+          updatedPages[entry.key] = changed
+              ? entry.value.copyWith(bubbles: newBubbles)
+              : entry.value;
+        }
+        workingSidecar = workingSidecar.copyWith(pages: updatedPages);
+        await _saveSidecar(workingSidecar);
       }
 
       final result = await widget.translationService.translateChapter(
         apiKey: apiKey,
         bubbles: targets,
         model: widget.settings.geminiModel,
+        maxBubblesPerBatch: pacing.maxBubbles,
+        maxCharsPerBatch: pacing.maxChars,
+        batchDelay: pacing.delay,
+        onBatchTranslated: persistBatch,
+        isCancelled: () => _cancelTranslation,
         onProgress: (done, total) {
           if (mounted) {
             setState(() {
-              _statusText = 'ترجمه دسته $done از $total...';
+              _statusText = 'ترجمه و ذخیره دسته $done از $total...';
+            });
+          }
+        },
+        onRateLimitWait: (waitSec, attempt, maxAttempts) {
+          if (mounted) {
+            setState(() {
+              _statusText =
+                  'محدودیت سرعت؛ ادامه خودکار تا $waitSec ثانیه ($attempt/$maxAttempts)...';
             });
           }
         },
       );
 
-      final failedSet = result.failedIds.toSet();
-      final updatedPages = <int, ComicPageData>{};
-      for (final entry in workingSidecar.pages.entries) {
-        final newBubbles = entry.value.bubbles.map((b) {
-          final translated = result.translations[b.id];
-          if (translated != null) {
-            return b.copyWith(
-              translatedText: translated,
-              translationFailed: false,
-            );
-          }
-          if (failedSet.contains(b.id)) {
-            return b.copyWith(translationFailed: true);
-          }
-          return b;
-        }).toList();
-        updatedPages[entry.key] = entry.value.copyWith(bubbles: newBubbles);
-      }
-
-      workingSidecar = workingSidecar.copyWith(pages: updatedPages);
-      await _saveSidecar(workingSidecar);
-
       final okCount = result.translations.length;
       final failCount = result.failedIds.length;
-      _showSnack(
-        failCount == 0
-            ? 'ترجمه کامل شد! ($okCount بالون ذخیره شد.)'
-            : '$okCount بالون ترجمه شد، $failCount مورد نیاز به تلاش مجدد دارد.',
-      );
+      final savedLocally = result.savedLocallyCount;
+      final savedHint = savedLocally > 0
+          ? ' ($savedLocally مورد تکراری/علامت بدون مصرف سهمیه)'
+          : '';
+
+      if (result.cancelled) {
+        _showSnack(
+          'ترجمه متوقف شد. $okCount بالون تا این لحظه ذخیره شده است$savedHint.',
+        );
+      } else {
+        _showSnack(
+          failCount == 0
+              ? 'ترجمه کامل شد! $okCount بالون ذخیره شد$savedHint.'
+              : '$okCount بالون ترجمه شد$savedHint، $failCount مورد نیاز به تلاش مجدد دارد.',
+        );
+      }
     } on TranslationException catch (e) {
       _showSnack(e.messageFa);
     } catch (e) {
@@ -849,6 +895,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       if (mounted) {
         setState(() {
           _isProcessing = false;
+          _isTranslating = false;
+          _cancelTranslation = false;
           _statusText = '';
         });
       }
@@ -1115,6 +1163,20 @@ class _ReaderScreenState extends State<ReaderScreen>
                     ),
                   ),
                 ],
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: TextButton.icon(
+                    onPressed: _isProcessing
+                        ? null
+                        : () {
+                            Navigator.pop(ctx);
+                            _scanAndTranslateChapter(forceRetranslate: true);
+                          },
+                    icon: const Icon(Icons.replay_rounded, size: 17),
+                    label: const Text('ترجمه مجدد کل چپتر (بازنویسی)'),
+                  ),
+                ),
               ],
             ),
           );
@@ -1315,6 +1377,32 @@ class _ReaderScreenState extends State<ReaderScreen>
                                           ),
                                         ),
                                       ),
+                                      if (_isTranslating) ...[
+                                        const SizedBox(width: 8),
+                                        InkWell(
+                                          onTap: _cancelTranslation
+                                              ? null
+                                              : () {
+                                                  setState(() {
+                                                    _cancelTranslation = true;
+                                                    _statusText =
+                                                        'در حال توقف ایمن...';
+                                                  });
+                                                },
+                                          borderRadius:
+                                              BorderRadius.circular(14),
+                                          child: Padding(
+                                            padding: const EdgeInsets.all(2),
+                                            child: Icon(
+                                              Icons.close_rounded,
+                                              size: 16,
+                                              color: _cancelTranslation
+                                                  ? preset.textSecondary
+                                                  : preset.danger,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),

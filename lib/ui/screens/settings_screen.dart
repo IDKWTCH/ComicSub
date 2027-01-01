@@ -272,6 +272,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                   ],
                 ),
+                const SizedBox(height: 14),
+                Text(
+                  'سرعت ارسال و جلوگیری از محدودیت (Rate Limit)',
+                  style: TextStyle(fontSize: 12, color: preset.textSecondary),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final pacing in TranslationPacingPreset.values)
+                      ChoiceChip(
+                        label: Text(pacing.labelFa),
+                        selected: _settings.translationPacing == pacing,
+                        onSelected: (_) => _updateSettings(
+                          _settings.copyWith(translationPacing: pacing),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '${_settings.translationPacing.subtitleFa}\n'
+                  '• متن‌های تکراری و علامت‌گذاری‌ها بدون مصرف سهمیه تکمیل می‌شوند و هر بسته بلافاصله ذخیره می‌شود.',
+                  style: TextStyle(
+                    fontSize: 11,
+                    height: 1.55,
+                    color: preset.textSecondary,
+                  ),
+                ),
               ],
             ),
           ),

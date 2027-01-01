@@ -51,10 +51,12 @@ class AppConstants {
   // Gemini API (strictly HTTPS, text-only payload)
   static const String geminiApiHost = 'generativelanguage.googleapis.com';
   static const String defaultGeminiModel = 'gemini-3.5-flash-lite';
-  static const int geminiMaxCharsPerBatch = 2200;
-  static const int geminiMaxBubblesPerBatch = 18;
-  static const int geminiContextTailSize = 5;
-  static const Duration geminiBatchDelay = Duration(milliseconds: 350);
+  static const int geminiMaxCharsPerBatch = 4000;
+  static const int geminiMaxBubblesPerBatch = 32;
+  static const int geminiContextTailSize = 3;
+  static const Duration geminiBatchDelay = Duration(milliseconds: 4500);
+  static const Duration geminiMaxBackoffDelay = Duration(seconds: 75);
+  static const int geminiMaxRateLimitRetries = 3;
   static const Duration geminiTimeout = Duration(seconds: 60);
 
   // Fonts bundled offline
