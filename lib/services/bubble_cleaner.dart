@@ -98,6 +98,71 @@ class BubbleCleaner {
     );
   }
 
+  /// Classifies a detected bubble's real interior shape by checking how closely
+  /// its 4 corners match the dominant interior [fillColorArgb].
+  ///
+  /// Immune to interior text strokes because only outer corner quadrants are
+  /// inspected:
+  /// - Corners filled near `6%` inset → `BubbleShape.rect` (sharp box/caption)
+  /// - Corners filled near `13%` inset → `BubbleShape.roundedRect` (manhwa rounded box/pill)
+  /// - Otherwise → `BubbleShape.ellipse` (classic oval/circular comic bubble)
+  static BubbleShape detectBubbleShape(
+    img.Image pageImage,
+    NormalizedRect rect,
+    int fillColorArgb, {
+    BubbleType type = BubbleType.speechBubble,
+  }) {
+    if (type == BubbleType.narrationBox) return BubbleShape.rect;
+
+    final w = pageImage.width;
+    final h = pageImage.height;
+    if (w <= 4 || h <= 4) return BubbleShape.roundedRect;
+
+    final x0 = (rect.left * w).round().clamp(0, w - 1);
+    final y0 = (rect.top * h).round().clamp(0, h - 1);
+    final x1 = (rect.right * w).round().clamp(x0 + 1, w);
+    final y1 = (rect.bottom * h).round().clamp(y0 + 1, h);
+
+    final bw = x1 - x0;
+    final bh = y1 - y0;
+    if (bw < 16 || bh < 16) return BubbleShape.roundedRect;
+
+    final fr = (fillColorArgb >> 16) & 0xFF;
+    final fg = (fillColorArgb >> 8) & 0xFF;
+    final fb = fillColorArgb & 0xFF;
+
+    bool matchesFill(int x, int y) {
+      final px = pageImage.getPixel(x.clamp(0, w - 1), y.clamp(0, h - 1));
+      final dr = px.r.toInt() - fr;
+      final dg = px.g.toInt() - fg;
+      final db = px.b.toInt() - fb;
+      return (dr * dr + dg * dg + db * db) <= 38 * 38 * 3;
+    }
+
+    int cornerMatchCount(double ratio) {
+      final ox = (bw * ratio).round().clamp(1, (bw ~/ 3).clamp(1, 36));
+      final oy = (bh * ratio).round().clamp(1, (bh ~/ 3).clamp(1, 36));
+      var matches = 0;
+      if (matchesFill(x0 + ox, y0 + oy)) matches++;
+      if (matchesFill(x1 - 1 - ox, y0 + oy)) matches++;
+      if (matchesFill(x0 + ox, y1 - 1 - oy)) matches++;
+      if (matchesFill(x1 - 1 - ox, y1 - 1 - oy)) matches++;
+      return matches;
+    }
+
+    final outerMatches = cornerMatchCount(0.055);
+    if (outerMatches >= 3) return BubbleShape.rect;
+
+    final midMatches = cornerMatchCount(0.125);
+    if (midMatches >= 3) return BubbleShape.roundedRect;
+
+    // Very wide or very tall speech containers behave far better as roundedRect.
+    final aspect = (bw / bh);
+    if (aspect > 2.3 || aspect < 0.48) return BubbleShape.roundedRect;
+
+    return BubbleShape.ellipse;
+  }
+
   /// Buckets RGB values (quantized to multiples of 8) to find the dominant
   /// mode bucket, then returns the per-channel median inside that bucket.
   static int _dominantColorMedianMode(List<int> argbSamples) {

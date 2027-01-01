@@ -102,12 +102,13 @@ class _PositionedBubble extends StatelessWidget {
     final hasTranslation = displayText.isNotEmpty;
     final fillColor = Color(bubble.backgroundColorArgb);
     final textColor = Color(bubble.textColorArgb);
-    final isEllipse = bubble.type.isElliptical;
+    final shape = bubble.effectiveShape;
 
     final layout = PersianTypesetter.fitTextInBubble(
       bubbleRect: Rect.fromLTWH(0, 0, rect.width, rect.height),
       text: displayText,
-      isEllipse: isEllipse,
+      isEllipse: shape == BubbleShape.ellipse,
+      shape: shape,
       innerPaddingRatio: bubble.innerPaddingRatio,
       fontFamily: bubble.fontFamily,
       fontWeight: bubble.isShout ? FontWeight.w700 : FontWeight.w500,
@@ -126,7 +127,7 @@ class _PositionedBubble extends StatelessWidget {
         child: Stack(
           alignment: Alignment.center,
           children: [
-            // Soft-feathered interior cleaning fill preserving comic outlines.
+            // Soft-feathered interior cleaning fill matching real bubble shape.
             if (hasTranslation || highlightOutline)
               CustomPaint(
                 size: Size(rect.width, rect.height),
@@ -134,7 +135,7 @@ class _PositionedBubble extends StatelessWidget {
                   color: hasTranslation
                       ? fillColor
                       : fillColor.withValues(alpha: 0.35),
-                  isEllipse: isEllipse,
+                  shape: shape,
                   featherRatio: bubble.featherRatio,
                   highlightOutline: highlightOutline || bubble.translationFailed,
                   outlineColor: bubble.translationFailed
@@ -143,18 +144,29 @@ class _PositionedBubble extends StatelessWidget {
                 ),
               ),
 
-            // Auto-typeset Persian RTL text centered inside the safe area.
+            // Auto-typeset Persian RTL text with zero-clip safety net:
+            // TextScaler.noScaling matches TextPainter exactly, and
+            // FittedBox(scaleDown) guarantees no line is ever half-cut.
             if (hasTranslation)
               Positioned.fromRect(
                 rect: layout.usableRect,
-                child: Center(
-                  child: Directionality(
-                    textDirection: TextDirection.rtl,
-                    child: Text(
-                      PersianTypesetter.normalizePersianTypography(displayText),
-                      textAlign: TextAlign.center,
-                      softWrap: true,
-                      style: layout.textStyle,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.center,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: layout.usableRect.width,
+                    ),
+                    child: Directionality(
+                      textDirection: TextDirection.rtl,
+                      child: Text(
+                        PersianTypesetter.normalizePersianTypography(displayText),
+                        textAlign: TextAlign.center,
+                        textScaler: TextScaler.noScaling,
+                        softWrap: true,
+                        overflow: TextOverflow.visible,
+                        style: layout.textStyle,
+                      ),
                     ),
                   ),
                 ),
@@ -187,14 +199,14 @@ class _PositionedBubble extends StatelessWidget {
 class _FeatheredBubbleFillPainter extends CustomPainter {
   const _FeatheredBubbleFillPainter({
     required this.color,
-    required this.isEllipse,
+    required this.shape,
     required this.featherRatio,
     required this.highlightOutline,
     required this.outlineColor,
   });
 
   final Color color;
-  final bool isEllipse;
+  final BubbleShape shape;
   final double featherRatio;
   final bool highlightOutline;
   final Color outlineColor;
@@ -213,14 +225,23 @@ class _FeatheredBubbleFillPainter extends CustomPainter {
     }
 
     // Slightly inset fill so crisp outer ink borders remain visible.
-    final inset = (size.shortestSide * 0.04).clamp(1.0, 6.0);
+    final inset = (size.shortestSide * 0.035).clamp(1.0, 5.0);
     final innerRect = rect.deflate(inset);
 
-    if (isEllipse) {
-      canvas.drawOval(innerRect, fillPaint);
-    } else {
-      final radius = Radius.circular((innerRect.shortestSide * 0.08).clamp(2, 10));
-      canvas.drawRRect(RRect.fromRectAndRadius(innerRect, radius), fillPaint);
+    switch (shape) {
+      case BubbleShape.ellipse:
+        canvas.drawOval(innerRect, fillPaint);
+      case BubbleShape.roundedRect:
+      case BubbleShape.auto:
+        final radius = Radius.circular(
+          (innerRect.shortestSide * 0.28).clamp(4.0, 28.0),
+        );
+        canvas.drawRRect(RRect.fromRectAndRadius(innerRect, radius), fillPaint);
+      case BubbleShape.rect:
+        final radius = Radius.circular(
+          (innerRect.shortestSide * 0.06).clamp(1.5, 6.0),
+        );
+        canvas.drawRRect(RRect.fromRectAndRadius(innerRect, radius), fillPaint);
     }
 
     if (highlightOutline) {
@@ -228,10 +249,21 @@ class _FeatheredBubbleFillPainter extends CustomPainter {
         ..color = outlineColor.withValues(alpha: 0.85)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.5;
-      if (isEllipse) {
-        canvas.drawOval(rect.deflate(0.75), strokePaint);
-      } else {
-        canvas.drawRect(rect.deflate(0.75), strokePaint);
+      final outlineRect = rect.deflate(0.75);
+      switch (shape) {
+        case BubbleShape.ellipse:
+          canvas.drawOval(outlineRect, strokePaint);
+        case BubbleShape.roundedRect:
+        case BubbleShape.auto:
+          final r = Radius.circular(
+            (outlineRect.shortestSide * 0.28).clamp(4.0, 28.0),
+          );
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(outlineRect, r),
+            strokePaint,
+          );
+        case BubbleShape.rect:
+          canvas.drawRect(outlineRect, strokePaint);
       }
     }
   }
@@ -239,7 +271,7 @@ class _FeatheredBubbleFillPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _FeatheredBubbleFillPainter oldDelegate) {
     return oldDelegate.color != color ||
-        oldDelegate.isEllipse != isEllipse ||
+        oldDelegate.shape != shape ||
         oldDelegate.featherRatio != featherRatio ||
         oldDelegate.highlightOutline != highlightOutline ||
         oldDelegate.outlineColor != outlineColor;

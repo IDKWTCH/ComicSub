@@ -192,6 +192,12 @@ class BubbleDetector {
           : refineBubbleContour(working, c.rect).rect;
       final polygon = _rectToRoundedPolygon(rect);
       final cleanStyle = BubbleCleaner.analyzeBubbleFill(working, rect);
+      final shape = BubbleCleaner.detectBubbleShape(
+        working,
+        rect,
+        cleanStyle.fillColorArgb,
+        type: c.type,
+      );
       bubbles.add(
         ComicBubble(
           id: 'p${pageIndex}_b$i',
@@ -203,6 +209,7 @@ class BubbleDetector {
           backgroundColorArgb: cleanStyle.fillColorArgb,
           textColorArgb: cleanStyle.textColorArgb,
           featherRatio: cleanStyle.featherRatio,
+          shape: shape,
         ),
       );
     }

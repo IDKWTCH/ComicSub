@@ -35,6 +35,7 @@ class _BubbleEditSheetState extends State<BubbleEditSheet> {
   late double? _fontSizeOverride;
   late NormalizedRect _rect;
   late BubbleType _type;
+  late BubbleShape _shape;
 
   static const List<int> _fillPalette = [
     0xFFFFFFFF, // Classic White
@@ -56,6 +57,7 @@ class _BubbleEditSheetState extends State<BubbleEditSheet> {
     _fontSizeOverride = widget.bubble.fontSizeOverride;
     _rect = widget.bubble.rect;
     _type = widget.bubble.type;
+    _shape = widget.bubble.shape;
   }
 
   @override
@@ -90,6 +92,7 @@ class _BubbleEditSheetState extends State<BubbleEditSheet> {
         clearFontSizeOverride: _fontSizeOverride == null,
         rect: _rect,
         type: _type,
+        shape: _shape,
         translationFailed: false,
         manualOverride: true,
       ),
@@ -181,19 +184,25 @@ class _BubbleEditSheetState extends State<BubbleEditSheet> {
               ],
             ),
             const SizedBox(height: 12),
-            Row(
+            Text('شکل بالون', style: TextStyle(fontSize: 12, color: p.textSecondary)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
               children: [
-                ChoiceChip(
-                  label: const Text('بیضی'),
-                  selected: _type == BubbleType.speechBubble,
-                  onSelected: (_) => setState(() => _type = BubbleType.speechBubble),
-                ),
-                const SizedBox(width: 8),
-                ChoiceChip(
-                  label: const Text('مستطیل (راوی)'),
-                  selected: _type == BubbleType.narrationBox,
-                  onSelected: (_) => setState(() => _type = BubbleType.narrationBox),
-                ),
+                for (final option in BubbleShape.values)
+                  ChoiceChip(
+                    label: Text(option.labelFa),
+                    selected: _shape == option,
+                    onSelected: (_) => setState(() {
+                      _shape = option;
+                      if (option == BubbleShape.rect) {
+                        _type = BubbleType.narrationBox;
+                      } else if (option == BubbleShape.ellipse) {
+                        _type = BubbleType.speechBubble;
+                      }
+                    }),
+                  ),
               ],
             ),
             const SizedBox(height: 14),

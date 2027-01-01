@@ -1,5 +1,8 @@
+import 'package:comicsub/models/comic_models.dart';
+import 'package:comicsub/services/bubble_cleaner.dart';
 import 'package:comicsub/services/persian_typesetter.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 
 void main() {
@@ -64,15 +67,22 @@ void main() {
       final ellipse = PersianTypesetter.fitTextInBubble(
         bubbleRect: rect,
         text: caption,
-        isEllipse: true,
+        shape: BubbleShape.ellipse,
+      );
+      final rounded = PersianTypesetter.fitTextInBubble(
+        bubbleRect: rect,
+        text: caption,
+        shape: BubbleShape.roundedRect,
       );
       final box = PersianTypesetter.fitTextInBubble(
         bubbleRect: rect,
         text: caption,
-        isEllipse: false,
+        shape: BubbleShape.rect,
       );
 
+      expect(rounded.fitsCompletely, isTrue);
       expect(box.fitsCompletely, isTrue);
+      expect(rounded.usableRect.width, greaterThan(ellipse.usableRect.width));
       expect(box.fontSize, greaterThanOrEqualTo(ellipse.fontSize));
     });
 
@@ -84,6 +94,48 @@ void main() {
       expect(normalized.contains('\u200C'), isTrue);
       expect(normalized.contains('\u064A'), isFalse);
       expect(normalized.contains('\u0643'), isFalse);
+    });
+  });
+
+  group('BubbleShape classification & serialization', () {
+    test('detects sharp rect vs oval bubbles from corner fill pixels', () {
+      const roi = NormalizedRect(left: 0, top: 0, width: 1, height: 1);
+
+      // Sharp white rectangle box
+      final rectImg = img.Image(width: 100, height: 80);
+      img.fill(rectImg, color: img.ColorRgb8(255, 255, 255));
+      expect(
+        BubbleCleaner.detectBubbleShape(rectImg, roi, 0xFFFFFFFF),
+        equals(BubbleShape.rect),
+      );
+
+      // Classic white oval on dark comic background
+      final ovalImg = img.Image(width: 100, height: 100);
+      img.fill(ovalImg, color: img.ColorRgb8(20, 20, 20));
+      img.fillCircle(ovalImg, x: 50, y: 50, radius: 46, color: img.ColorRgb8(255, 255, 255));
+      expect(
+        BubbleCleaner.detectBubbleShape(ovalImg, roi, 0xFFFFFFFF),
+        equals(BubbleShape.ellipse),
+      );
+    });
+
+    test('ComicBubble round-trips shape and defaults legacy JSON to roundedRect', () {
+      const bubble = ComicBubble(
+        id: 'p0_b0',
+        pageIndex: 0,
+        rect: NormalizedRect(left: 0.1, top: 0.1, width: 0.3, height: 0.2),
+        type: BubbleType.speechBubble,
+        confidence: 0.9,
+        shape: BubbleShape.ellipse,
+      );
+      final parsed = ComicBubble.fromJson(bubble.toJson());
+      expect(parsed.shape, equals(BubbleShape.ellipse));
+      expect(parsed.effectiveShape, equals(BubbleShape.ellipse));
+
+      final legacyJson = bubble.toJson()..remove('shape');
+      final legacy = ComicBubble.fromJson(legacyJson);
+      expect(legacy.shape, equals(BubbleShape.auto));
+      expect(legacy.effectiveShape, equals(BubbleShape.roundedRect));
     });
   });
 }

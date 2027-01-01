@@ -74,6 +74,25 @@ enum BubbleType {
   }
 }
 
+/// Visual contour shape used for interior cleaning fill & Persian text fitting.
+enum BubbleShape {
+  auto('auto', 'خودکار'),
+  ellipse('ellipse', 'بیضی / دایره'),
+  roundedRect('rounded_rect', 'مستطیل گرد'),
+  rect('rect', 'مستطیل تخت');
+
+  const BubbleShape(this.id, this.labelFa);
+  final String id;
+  final String labelFa;
+
+  static BubbleShape fromId(String? id) {
+    for (final s in values) {
+      if (s.id == id) return s;
+    }
+    return BubbleShape.auto;
+  }
+}
+
 /// Normalized rectangle in `[0.0, 1.0]` page coordinates so overlays remain
 /// perfectly aligned across zoom levels, downsampling ratios, and DPIs.
 class NormalizedRect {
@@ -212,13 +231,14 @@ class ComicBubble {
     this.translatedText = '',
     this.backgroundColorArgb = 0xFFFFFFFF,
     this.textColorArgb = 0xFF141414,
-    this.innerPaddingRatio = 0.10,
+    this.innerPaddingRatio = 0.07,
     this.featherRatio = 0.08,
     this.fontFamily = AppConstants.fontDialogue,
     this.fontSizeOverride,
     this.isShout = false,
     this.translationFailed = false,
     this.manualOverride = false,
+    this.shape = BubbleShape.auto,
   });
 
   final String id;
@@ -239,6 +259,16 @@ class ComicBubble {
   final bool isShout;
   final bool translationFailed;
   final bool manualOverride;
+  final BubbleShape shape;
+
+  /// Resolves the concrete bubble shape (handles legacy sidecars without `shape`).
+  BubbleShape get effectiveShape {
+    if (shape != BubbleShape.auto) return shape;
+    if (type == BubbleType.narrationBox) return BubbleShape.rect;
+    // Default speech/thought bubbles to soft roundedRect instead of cramped oval
+    // so both oval bubbles and manhwa rounded boxes fit cleanly with extra room.
+    return BubbleShape.roundedRect;
+  }
 
   ComicBubble copyWith({
     String? id,
@@ -260,6 +290,7 @@ class ComicBubble {
     bool? isShout,
     bool? translationFailed,
     bool? manualOverride,
+    BubbleShape? shape,
   }) {
     return ComicBubble(
       id: id ?? this.id,
@@ -282,6 +313,7 @@ class ComicBubble {
       isShout: isShout ?? this.isShout,
       translationFailed: translationFailed ?? this.translationFailed,
       manualOverride: manualOverride ?? this.manualOverride,
+      shape: shape ?? this.shape,
     );
   }
 
@@ -304,6 +336,7 @@ class ComicBubble {
         'isShout': isShout,
         'translationFailed': translationFailed,
         'manualOverride': manualOverride,
+        'shape': shape.id,
       };
 
   factory ComicBubble.fromJson(Map<String, dynamic> json) {
@@ -328,7 +361,7 @@ class ComicBubble {
           (json['backgroundColorArgb'] as num?)?.toInt() ?? 0xFFFFFFFF,
       textColorArgb: (json['textColorArgb'] as num?)?.toInt() ?? 0xFF141414,
       innerPaddingRatio:
-          ((json['innerPaddingRatio'] as num?)?.toDouble() ?? 0.10)
+          ((json['innerPaddingRatio'] as num?)?.toDouble() ?? 0.07)
               .clamp(0.02, 0.30),
       featherRatio:
           ((json['featherRatio'] as num?)?.toDouble() ?? 0.08).clamp(0.0, 0.25),
@@ -338,6 +371,7 @@ class ComicBubble {
       isShout: (json['isShout'] as bool?) ?? false,
       translationFailed: (json['translationFailed'] as bool?) ?? false,
       manualOverride: (json['manualOverride'] as bool?) ?? false,
+      shape: BubbleShape.fromId(json['shape'] as String?),
     );
   }
 }

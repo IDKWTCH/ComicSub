@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../core/constants.dart';
+import '../models/comic_models.dart';
 
 /// Output of [PersianTypesetter.fitTextInBubble].
 class BubbleLayoutResult {
@@ -22,30 +23,36 @@ class BubbleLayoutResult {
 }
 
 /// Offline Persian (RTL) auto-typesetter with binary-search font fitting for
-/// both elliptical speech bubbles and rectangular narration/caption boxes.
+/// elliptical speech bubbles, rounded manhwa boxes, and flat narration captions.
 class PersianTypesetter {
   PersianTypesetter._();
 
   /// Computes the maximum readable font size so [text] wraps and fits cleanly
   /// inside [bubbleRect] with zero overflow and safe margins.
   ///
-  /// - Supports `isEllipse` (inscribed safe region for rounded speech/thought bubbles)
-  ///   and rectangle mode (narration boxes / captions).
-  /// - Uses binary search over `[minFontSize, maxFontSize]`.
+  /// - Uses `shape` (or falls back to `isEllipse` for legacy callers).
+  /// - Uses `TextScaler.noScaling` so Android system font scale cannot cause
+  ///   measured text and rendered text to disagree and clip lines.
   /// - Preserves Persian RTL directionality and ZWNJ (`\u200C` / نیم‌فاصله).
   static BubbleLayoutResult fitTextInBubble({
     required Rect bubbleRect,
     required String text,
     bool isEllipse = true,
-    double innerPaddingRatio = 0.10,
+    BubbleShape? shape,
+    double innerPaddingRatio = 0.07,
     String fontFamily = AppConstants.fontDialogue,
     FontWeight fontWeight = FontWeight.w500,
     Color textColor = const Color(0xFF141414),
-    double minFontSize = 6.0,
+    double minFontSize = 4.5,
     double maxFontSize = 42.0,
-    double lineHeight = 1.28,
+    double lineHeight = 1.24,
     double? fontSizeOverride,
   }) {
+    final resolvedShape = (shape != null && shape != BubbleShape.auto)
+        ? shape
+        : (isEllipse ? BubbleShape.ellipse : BubbleShape.rect);
+    final checkEllipse = resolvedShape == BubbleShape.ellipse;
+
     final safePadding = innerPaddingRatio.clamp(0.02, 0.30);
     final padX = bubbleRect.width * safePadding;
     final padY = bubbleRect.height * safePadding;
@@ -57,17 +64,16 @@ class PersianTypesetter {
       (bubbleRect.height - 2 * padY).clamp(1.0, double.infinity),
     );
 
-    // For elliptical bubbles, inscribe a safe box inside the ellipse so corner
-    // lines do not touch or clip curved bubble outlines.
-    final usableWidth =
-        isEllipse ? paddedRect.width * 0.78 : paddedRect.width;
-    final usableHeight =
-        isEllipse ? paddedRect.height * 0.76 : paddedRect.height;
+    final (widthFactor, heightFactor) = switch (resolvedShape) {
+      BubbleShape.ellipse => (0.84, 0.80),
+      BubbleShape.roundedRect => (0.92, 0.90),
+      _ => (0.96, 0.94),
+    };
 
     final usableRect = Rect.fromCenter(
       center: paddedRect.center,
-      width: usableWidth.clamp(1.0, double.infinity),
-      height: usableHeight.clamp(1.0, double.infinity),
+      width: (paddedRect.width * widthFactor).clamp(1.0, double.infinity),
+      height: (paddedRect.height * heightFactor).clamp(1.0, double.infinity),
     );
 
     final normalizedText = normalizePersianTypography(text);
@@ -141,8 +147,8 @@ class PersianTypesetter {
       final fitsBox = measured.size.width <= usableRect.width + 0.25 &&
           measured.size.height <= usableRect.height + 0.25;
 
-      // Extra ellipse boundary check on rendered line widths.
-      final fitsShape = !isEllipse ||
+      // Extra ellipse boundary check on rendered line widths only for true ovals.
+      final fitsShape = !checkEllipse ||
           _linesFitInEllipse(
             lines: measured.lines,
             ellipseWidth: paddedRect.width,
@@ -220,6 +226,7 @@ class PersianTypesetter {
       text: TextSpan(text: text, style: style),
       textDirection: TextDirection.rtl,
       textAlign: TextAlign.center,
+      textScaler: TextScaler.noScaling,
     )..layout(minWidth: 0, maxWidth: maxWidth);
 
     final lines = painter.computeLineMetrics();
