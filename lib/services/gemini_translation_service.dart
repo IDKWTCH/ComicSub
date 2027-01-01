@@ -181,6 +181,7 @@ Examples:
     int maxCharsPerBatch = AppConstants.geminiMaxCharsPerBatch,
     Duration batchDelay = AppConstants.geminiBatchDelay,
     int maxRateLimitRetries = AppConstants.geminiMaxRateLimitRetries,
+    List<List<String>> initialContext = const [],
     void Function(int completedBatches, int totalBatches)? onProgress,
     FutureOr<void> Function(
       Map<String, String> batchTranslations,
@@ -224,7 +225,9 @@ Examples:
       maxChars: maxCharsPerBatch,
       maxItems: maxBubblesPerBatch,
     );
-    final contextTail = <List<String>>[];
+    final contextTail = <List<String>>[
+      ...initialContext.take(AppConstants.geminiContextTailSize),
+    ];
     var effectiveDelay = batchDelay;
     var cancelled = false;
 

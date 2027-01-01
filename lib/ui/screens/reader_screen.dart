@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/constants.dart';
 import '../../core/security/secure_storage.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/comic_models.dart';
@@ -115,14 +116,20 @@ class _ReaderScreenState extends State<ReaderScreen>
   // Controllers
   PageController? _pageController;
   final ScrollController _verticalController = ScrollController();
+  final GlobalKey _verticalListKey = GlobalKey();
 
-  // Custom zero-conflict 2-finger pinch + pan zoom engine
+  // Custom zero-conflict 2-finger pinch + continuous-scroll zoom engine
   double _scale = 1.0;
   Offset _pan = Offset.zero;
   double _baseScale = 1.0;
   Offset _basePan = Offset.zero;
   double _initialPinchDist = 0.0;
   Offset _initialFocalPoint = Offset.zero;
+  double _initialVerticalContentY = 0.0;
+  double _animVerticalContentY = 0.0;
+  double _animVerticalFocalY = 0.0;
+  bool _animAffectsVerticalScroll = false;
+  double _lastViewportHeight = 800.0;
   Offset _lastSinglePanPos = Offset.zero;
   Offset _lastDoubleTapLocal = Offset.zero;
   final Map<int, Offset> _activePointers = {};
@@ -152,10 +159,20 @@ class _ReaderScreenState extends State<ReaderScreen>
         final s = _scaleAnim;
         final p = _panAnim;
         if (s != null && p != null && mounted) {
+          final nextScale = s.value;
+          final nextPan = p.value;
+          final lockVertical = _animAffectsVerticalScroll &&
+              _readingMode == ReadingMode.verticalScroll &&
+              _verticalController.hasClients;
           setState(() {
-            _scale = s.value;
-            _pan = p.value;
+            _scale = nextScale;
+            _pan = nextPan;
           });
+          if (lockVertical) {
+            final targetOffset =
+                _animVerticalContentY * nextScale - _animVerticalFocalY;
+            _scheduleVerticalOffset(targetOffset, nextScale);
+          }
         }
       });
     _verticalController.addListener(_handleVerticalScroll);
@@ -263,12 +280,40 @@ class _ReaderScreenState extends State<ReaderScreen>
     return viewportWidth / size.aspectRatio;
   }
 
-  double _offsetForVerticalPage(int targetIndex, double viewportWidth) {
+  double _offsetForVerticalPage(
+    int targetIndex,
+    double viewportWidth, {
+    double scale = 1.0,
+  }) {
     var offset = 0.0;
     for (var i = 0; i < targetIndex && i < _pageIds.length; i++) {
-      offset += _estimatedHeightForPage(i, viewportWidth) + _pageGapPx;
+      offset += (_estimatedHeightForPage(i, viewportWidth) + _pageGapPx) * scale;
     }
     return offset;
+  }
+
+  double _totalScaledVerticalHeight(double viewportWidth, double scale) {
+    var total = 0.0;
+    for (var i = 0; i < _pageIds.length; i++) {
+      total += (_estimatedHeightForPage(i, viewportWidth) + _pageGapPx) * scale;
+    }
+    return total;
+  }
+
+  void _scheduleVerticalOffset(double targetOffset, double scale) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_verticalController.hasClients) return;
+      final estimatedMax = math.max(
+        0.0,
+        _totalScaledVerticalHeight(_lastViewportWidth, scale) - _lastViewportHeight,
+      );
+      final liveMax = math.max(_verticalController.position.maxScrollExtent, estimatedMax);
+      final clamped = targetOffset
+          .clamp(0.0, _verticalController.position.maxScrollExtent.clamp(0.0, liveMax));
+      if ((_verticalController.offset - clamped).abs() > 0.5) {
+        _verticalController.jumpTo(clamped);
+      }
+    });
   }
 
   void _handleVerticalScroll() {
@@ -282,7 +327,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     var acc = 0.0;
     var active = 0;
     for (var i = 0; i < _pageIds.length; i++) {
-      final h = _estimatedHeightForPage(i, _lastViewportWidth) + _pageGapPx;
+      final h = (_estimatedHeightForPage(i, _lastViewportWidth) + _pageGapPx) * _scale;
       if (scrollCenter < acc + h) {
         active = i;
         break;
@@ -299,8 +344,11 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _jumpToVerticalPage(int index, {bool animate = true}) {
     if (!_verticalController.hasClients) return;
-    final target = _offsetForVerticalPage(index, _lastViewportWidth)
-        .clamp(0.0, _verticalController.position.maxScrollExtent);
+    final target = _offsetForVerticalPage(
+      index,
+      _lastViewportWidth,
+      scale: _scale,
+    ).clamp(0.0, _verticalController.position.maxScrollExtent);
     if (animate) {
       _verticalController.animateTo(
         target,
@@ -533,6 +581,11 @@ class _ReaderScreenState extends State<ReaderScreen>
   Offset _clampPan(Offset candidate, double targetScale, Size viewport) {
     if (targetScale <= 1.001) return Offset.zero;
     final maxX = viewport.width * (targetScale - 1.0) * 0.5;
+    // In continuous vertical mode, vertical panning is handled natively by
+    // ListView.builder so you can scroll straight through ALL pages while zoomed!
+    if (_readingMode == ReadingMode.verticalScroll) {
+      return Offset(candidate.dx.clamp(-maxX, maxX), 0.0);
+    }
     final maxY = viewport.height * (targetScale - 1.0) * 0.5;
     return Offset(
       candidate.dx.clamp(-maxX, maxX),
@@ -540,7 +593,21 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  void _animateZoom(double targetScale, Offset targetPan) {
+  void _animateZoom(
+    double targetScale,
+    Offset targetPan, {
+    double? verticalFocalY,
+  }) {
+    if (_readingMode == ReadingMode.verticalScroll &&
+        _verticalController.hasClients) {
+      final focalY = verticalFocalY ?? (_lastViewportHeight * 0.5);
+      _animVerticalFocalY = focalY;
+      _animVerticalContentY = (_verticalController.offset + focalY) / math.max(0.1, _scale);
+      _animAffectsVerticalScroll = true;
+    } else {
+      _animAffectsVerticalScroll = false;
+    }
+
     _scaleAnim = Tween<double>(begin: _scale, end: targetScale).animate(
       CurvedAnimation(parent: _zoomAnimController, curve: Curves.easeOutCubic),
     );
@@ -568,8 +635,13 @@ class _ReaderScreenState extends State<ReaderScreen>
     const targetScale = 2.5;
     final center = Offset(viewport.width * 0.5, viewport.height * 0.5);
     final delta = _lastDoubleTapLocal - center;
-    final targetPan = _clampPan(-delta * (targetScale - 1.0), targetScale, viewport);
-    _animateZoom(targetScale, targetPan);
+    final targetPan =
+        _clampPan(-delta * (targetScale - 1.0), targetScale, viewport);
+    _animateZoom(
+      targetScale,
+      targetPan,
+      verticalFocalY: _lastDoubleTapLocal.dy,
+    );
   }
 
   void _onPointerDown(PointerDownEvent event, Size viewport) {
@@ -585,7 +657,14 @@ class _ReaderScreenState extends State<ReaderScreen>
       _initialFocalPoint = (pts[0] + pts[1]) * 0.5;
       _baseScale = _scale;
       _basePan = _pan;
+      if (_readingMode == ReadingMode.verticalScroll &&
+          _verticalController.hasClients) {
+        _initialVerticalContentY =
+            (_verticalController.offset + _initialFocalPoint.dy) /
+                math.max(0.1, _baseScale);
+      }
       _zoomAnimController.stop();
+      _animAffectsVerticalScroll = false;
     }
   }
 
@@ -597,9 +676,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       final pts = _activePointers.values.toList();
       final currDist = math.max(12.0, (pts[0] - pts[1]).distance);
       final currFocal = (pts[0] + pts[1]) * 0.5;
-      final nextScale = (_baseScale * (currDist / _initialPinchDist)).clamp(1.0, 5.0);
+      final nextScale =
+          (_baseScale * (currDist / _initialPinchDist)).clamp(1.0, 5.0);
 
-      // Keep the content under the midpoint between the two fingers locked!
       final center = Offset(viewport.width * 0.5, viewport.height * 0.5);
       final focalDelta = currFocal - _initialFocalPoint;
       final scaleRatio = nextScale / math.max(0.1, _baseScale);
@@ -608,16 +687,37 @@ class _ReaderScreenState extends State<ReaderScreen>
           baseOffsetFromCenter +
           focalDelta;
 
+      final clampedPan = _clampPan(rawPan, nextScale, viewport);
       setState(() {
         _scale = nextScale;
-        _pan = _clampPan(rawPan, nextScale, viewport);
+        _pan = clampedPan;
       });
+
+      if (_readingMode == ReadingMode.verticalScroll &&
+          _verticalController.hasClients) {
+        final targetOffset = _initialVerticalContentY * nextScale - currFocal.dy;
+        _scheduleVerticalOffset(targetOffset, nextScale);
+      }
     } else if (_isZoomed && !_didMultiTouch) {
       final delta = event.localPosition - _lastSinglePanPos;
       _lastSinglePanPos = event.localPosition;
-      setState(() {
-        _pan = _clampPan(_pan + delta, _scale, viewport);
-      });
+      if (_readingMode == ReadingMode.verticalScroll) {
+        // Horizontal pan only; ListView.builder scrolls vertically seamlessly across ALL pages!
+        if (delta.dx.abs() > 0.25) {
+          final nextPan = _clampPan(
+            Offset(_pan.dx + delta.dx, 0.0),
+            _scale,
+            viewport,
+          );
+          if (nextPan.dx != _pan.dx) {
+            setState(() => _pan = nextPan);
+          }
+        }
+      } else {
+        setState(() {
+          _pan = _clampPan(_pan + delta, _scale, viewport);
+        });
+      }
     }
   }
 
@@ -628,10 +728,19 @@ class _ReaderScreenState extends State<ReaderScreen>
     } else if (_activePointers.isEmpty) {
       _didMultiTouch = false;
       if (_scale < 1.05) {
+        final hadVertical = _readingMode == ReadingMode.verticalScroll &&
+            _verticalController.hasClients;
+        final prevOffset = hadVertical ? _verticalController.offset : 0.0;
+        final prevScale = _scale;
         setState(() {
           _scale = 1.0;
           _pan = Offset.zero;
         });
+        if (hadVertical && (prevScale - 1.0).abs() > 0.005) {
+          final anchor = _lastViewportHeight * 0.5;
+          final contentY = (prevOffset + anchor) / math.max(0.1, prevScale);
+          _scheduleVerticalOffset(contentY - anchor, 1.0);
+        }
       }
     }
   }
@@ -739,6 +848,8 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _scanAndTranslateChapter({
     bool retryFailedOnly = false,
     bool forceRetranslate = false,
+    Set<int>? pageIndices,
+    String? scopeLabel,
   }) async {
     final sidecar = _sidecar;
     if (sidecar == null || _isProcessing) return;
@@ -749,24 +860,41 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
 
+    final targetPages = pageIndices == null
+        ? List<int>.generate(_pageIds.length, (i) => i)
+        : (pageIndices
+            .where((i) => i >= 0 && i < _pageIds.length)
+            .toList()
+          ..sort());
+    if (targetPages.isEmpty) return;
+    final targetPageSet = targetPages.toSet();
+    final scopeTitle = scopeLabel ?? 'کل چپتر';
+
     setState(() {
       _isProcessing = true;
       _isTranslating = false;
       _cancelTranslation = false;
       _statusText = retryFailedOnly
           ? 'در حال تلاش مجدد برای بالون‌های ناموفق...'
-          : 'در حال استخراج متن صفحات روی دستگاه...';
+          : 'بررسی متن استخراج‌شده ($scopeTitle)...';
     });
 
     try {
       final pages = Map<int, ComicPageData>.from(sidecar.pages);
+      var workingSidecar = sidecar.copyWith(pages: pages);
 
       if (!retryFailedOnly) {
-        for (var i = 0; i < _pageIds.length; i++) {
-          if (pages.containsKey(i) && pages[i]!.bubbles.isNotEmpty) continue;
+        for (var idx = 0; idx < targetPages.length; idx++) {
+          final i = targetPages[idx];
+          final existing = pages[i];
+          // Skip pages already OCR'd — even if they had 0 bubbles (silent/cover pages)!
+          if (existing != null && existing.processedWithModel.isNotEmpty) {
+            continue;
+          }
           if (mounted) {
             setState(() {
-              _statusText = 'تشخیص و OCR صفحه ${i + 1} از ${_pageIds.length}...';
+              _statusText =
+                  'تشخیص و OCR صفحه ${i + 1} (${idx + 1} از ${targetPages.length})...';
             });
           }
           final bytes = await _getCrispScanBytes(i);
@@ -780,35 +908,70 @@ class _ReaderScreenState extends State<ReaderScreen>
             iouThreshold: widget.settings.iouThreshold,
             customModelPath: widget.settings.customModelPath,
           );
+          // Persist OCR immediately after EACH page so a later API error NEVER forces re-OCR!
+          workingSidecar = sidecar.copyWith(pages: Map<int, ComicPageData>.from(pages));
+          await _saveSidecar(workingSidecar);
         }
       }
 
-      var workingSidecar = sidecar.copyWith(pages: pages);
-      await _saveSidecar(workingSidecar);
-
-      final targets = workingSidecar.allBubbles.where((b) {
-        if (b.originalText.trim().isEmpty) return false;
-        if (retryFailedOnly) return b.translationFailed;
-        if (forceRetranslate) return true;
-        // Skip already-translated bubbles so re-running continues cleanly without wasting quota.
-        return b.translatedText.trim().isEmpty || b.translationFailed;
+      final scopedBubbles = workingSidecar.allBubbles.where((b) {
+        if (!targetPageSet.contains(b.pageIndex)) return false;
+        return b.originalText.trim().isNotEmpty;
       }).toList();
+
+      var alreadyTranslatedCount = 0;
+      final targets = <ComicBubble>[];
+      for (final b in scopedBubbles) {
+        final hasValidFa =
+            b.translatedText.trim().isNotEmpty && !b.translationFailed;
+        if (retryFailedOnly) {
+          if (b.translationFailed) targets.add(b);
+        } else if (forceRetranslate) {
+          targets.add(b);
+        } else if (hasValidFa) {
+          alreadyTranslatedCount++;
+        } else {
+          targets.add(b);
+        }
+      }
 
       if (targets.isEmpty) {
         _showSnack(
           retryFailedOnly
               ? 'مورد ناموفقی برای تلاش مجدد وجود ندارد.'
-              : 'همه بالون‌ها قبلاً ترجمه شده‌اند! (برای بازنویسی از تنظیمات ریدر «ترجمه مجدد کل چپتر» را بزنید.)',
+              : scopedBubbles.isEmpty
+                  ? 'متن انگلیسی قابل ترجمه‌ای در $scopeTitle پیدا نشد.'
+                  : 'همه بالون‌های $scopeTitle قبلاً ترجمه شده‌اند! (برای بازنویسی گزینه «بازنویسی» را بزنید.)',
         );
         return;
       }
+
+      // Seed up to 3 already-translated lines right before the first target
+      // bubble so 1-page / 5-page / resumed runs keep consistent tone & names.
+      final firstTarget = targets.first;
+      final priorTranslated = workingSidecar.allBubbles.where((b) {
+        if (b.translatedText.trim().isEmpty || b.translationFailed) return false;
+        if (b.originalText.trim().isEmpty) return false;
+        if (b.pageIndex < firstTarget.pageIndex) return true;
+        return b.pageIndex == firstTarget.pageIndex &&
+            b.readingOrder < firstTarget.readingOrder;
+      }).toList();
+      final tailStart = math.max(
+        0,
+        priorTranslated.length - AppConstants.geminiContextTailSize,
+      );
+      final initialContext = priorTranslated
+          .sublist(tailStart)
+          .map((b) => [b.originalText.trim(), b.translatedText.trim()])
+          .toList();
 
       final pacing = widget.settings.translationPacing;
       if (mounted) {
         setState(() {
           _isTranslating = true;
-          _statusText =
-              'آماده‌سازی ${targets.length} بالون (حذف تکرارها و بسته‌بندی بهینه)...';
+          _statusText = alreadyTranslatedCount > 0
+              ? 'ادامه $scopeTitle: ${targets.length} بالون مانده ($alreadyTranslatedCount قبلاً ترجمه شده)...'
+              : 'آماده‌سازی ${targets.length} بالون ($scopeTitle)...';
         });
       }
 
@@ -850,12 +1013,13 @@ class _ReaderScreenState extends State<ReaderScreen>
         maxBubblesPerBatch: pacing.maxBubbles,
         maxCharsPerBatch: pacing.maxChars,
         batchDelay: pacing.delay,
+        initialContext: initialContext,
         onBatchTranslated: persistBatch,
         isCancelled: () => _cancelTranslation,
         onProgress: (done, total) {
           if (mounted) {
             setState(() {
-              _statusText = 'ترجمه و ذخیره دسته $done از $total...';
+              _statusText = 'ترجمه و ذخیره دسته $done از $total ($scopeTitle)...';
             });
           }
         },
@@ -883,14 +1047,14 @@ class _ReaderScreenState extends State<ReaderScreen>
       } else {
         _showSnack(
           failCount == 0
-              ? 'ترجمه کامل شد! $okCount بالون ذخیره شد$savedHint.'
+              ? 'ترجمه $scopeTitle کامل شد! $okCount بالون ذخیره شد$savedHint.'
               : '$okCount بالون ترجمه شد$savedHint، $failCount مورد نیاز به تلاش مجدد دارد.',
         );
       }
     } on TranslationException catch (e) {
       _showSnack(e.messageFa);
     } catch (e) {
-      _showSnack('خطا در ترجمه چپتر: $e');
+      _showSnack('خطا در ترجمه ($scopeTitle): $e');
     } finally {
       if (mounted) {
         setState(() {
@@ -901,6 +1065,150 @@ class _ReaderScreenState extends State<ReaderScreen>
         });
       }
     }
+  }
+
+  void _showTranslateScopeSheet() {
+    if (_isProcessing || _pageIds.isEmpty) return;
+    final preset = AppThemePreset.fromId(widget.settings.themeId);
+    final currentIdx = _currentPage;
+    final endFiveIdx = math.min(_pageIds.length - 1, currentIdx + 4);
+    final fivePages = {
+      for (var i = currentIdx; i <= endFiveIdx; i++) i,
+    };
+    final fiveCount = fivePages.length;
+
+    int pendingCountFor(Set<int>? scope) {
+      final bubbles = _sidecar?.allBubbles ?? const [];
+      return bubbles.where((b) {
+        if (b.originalText.trim().isEmpty) return false;
+        if (scope != null && !scope.contains(b.pageIndex)) return false;
+        return b.translatedText.trim().isEmpty || b.translationFailed;
+      }).length;
+    }
+
+    final currentPending = pendingCountFor({currentIdx});
+    final fivePending = pendingCountFor(fivePages);
+    final chapterPending = pendingCountFor(null);
+
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: preset.border,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              'محدوده ترجمه با Gemini',
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w700,
+                color: preset.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'متن‌های OCR شده و دسته‌های ترجمه‌شده همیشه ذخیره می‌شوند و دفعه بعد از ادامه پیش می‌روند.',
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.5,
+                color: preset.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 14),
+            _TranslateScopeTile(
+              preset: preset,
+              icon: Icons.article_outlined,
+              title: 'ترجمه همین صفحه (صفحه ${currentIdx + 1})',
+              subtitle: currentPending > 0
+                  ? '$currentPending بالون ترجمه‌نشده آماده ارسال'
+                  : 'سریع‌ترین و کم‌مصرف‌ترین گزینه برای سهمیه کلید',
+              onTap: () {
+                Navigator.pop(ctx);
+                _scanAndTranslateChapter(
+                  pageIndices: {currentIdx},
+                  scopeLabel: 'صفحه ${currentIdx + 1}',
+                );
+              },
+            ),
+            const SizedBox(height: 8),
+            _TranslateScopeTile(
+              preset: preset,
+              icon: Icons.layers_outlined,
+              title: fiveCount > 1
+                  ? 'ترجمه ۵ صفحه (صفحه ${currentIdx + 1} تا ${endFiveIdx + 1})'
+                  : 'ترجمه صفحه باقی‌مانده (صفحه ${currentIdx + 1})',
+              subtitle: fivePending > 0
+                  ? '$fivePending بالون ترجمه‌نشده در این بازه'
+                  : 'صفحه کنونی + حداکثر ۴ صفحه بعدی با حفظ پیوستگی لحن',
+              highlighted: true,
+              onTap: () {
+                Navigator.pop(ctx);
+                _scanAndTranslateChapter(
+                  pageIndices: fivePages,
+                  scopeLabel: fiveCount > 1
+                      ? 'صفحات ${currentIdx + 1} تا ${endFiveIdx + 1}'
+                      : 'صفحه ${currentIdx + 1}',
+                );
+              },
+            ),
+            const SizedBox(height: 8),
+            _TranslateScopeTile(
+              preset: preset,
+              icon: Icons.auto_awesome_rounded,
+              title: 'ترجمه کل چپتر (از ادامه)',
+              subtitle: chapterPending > 0
+                  ? '$chapterPending بالون ترجمه‌نشده در کل چپتر'
+                  : 'صفحات قبلی و دسته‌های انجام‌شده رد می‌شوند',
+              onTap: () {
+                Navigator.pop(ctx);
+                _scanAndTranslateChapter(scopeLabel: 'کل چپتر');
+              },
+            ),
+            if (_hasFailedBubbles) ...[
+              const SizedBox(height: 8),
+              _TranslateScopeTile(
+                preset: preset,
+                icon: Icons.refresh_rounded,
+                title: 'تلاش مجدد برای بالون‌های ناموفق',
+                subtitle: 'فقط مواردی که قبلاً خطا داده‌اند دوباره ارسال می‌شوند',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _scanAndTranslateChapter(
+                    retryFailedOnly: true,
+                    scopeLabel: 'موارد ناموفق',
+                  );
+                },
+              ),
+            ],
+            const SizedBox(height: 6),
+            TextButton.icon(
+              onPressed: () {
+                Navigator.pop(ctx);
+                _scanAndTranslateChapter(
+                  pageIndices: {currentIdx},
+                  forceRetranslate: true,
+                  scopeLabel: 'صفحه ${currentIdx + 1}',
+                );
+              },
+              icon: const Icon(Icons.replay_rounded, size: 17),
+              label: Text('بازنویسی ترجمه همین صفحه (صفحه ${currentIdx + 1})'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   void _openBubbleEdit(ComicBubble bubble) {
@@ -1217,10 +1525,11 @@ class _ReaderScreenState extends State<ReaderScreen>
                         constraints.maxHeight,
                       );
                       _lastViewportWidth = viewport.width;
+                      _lastViewportHeight = viewport.height;
 
                       return Stack(
                         children: [
-                          // Reader surface with raw 2-finger pinch + smooth pan
+                          // Reader surface with raw 2-finger pinch + continuous zoomed scroll
                           Positioned.fill(
                             child: Listener(
                               onPointerDown: (e) => _onPointerDown(e, viewport),
@@ -1228,18 +1537,16 @@ class _ReaderScreenState extends State<ReaderScreen>
                               onPointerUp: _onPointerUp,
                               onPointerCancel: _onPointerUp,
                               child: ClipRect(
-                                child: (_scale <= 1.001 && _pan == Offset.zero)
-                                    ? (_readingMode == ReadingMode.verticalScroll
-                                        ? _buildVerticalReader(preset, viewport)
-                                        : _buildHorizontalReader(preset, viewport))
+                                child: _readingMode == ReadingMode.verticalScroll
+                                    ? _buildVerticalReader(preset, viewport)
                                     : Transform(
                                         alignment: Alignment.center,
-                                        transform: Matrix4.identity()
-                                          ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
-                                          ..scaleByDouble(_scale, _scale, 1.0, 1.0),
-                                        child: _readingMode == ReadingMode.verticalScroll
-                                            ? _buildVerticalReader(preset, viewport)
-                                            : _buildHorizontalReader(preset, viewport),
+                                        transform: (_scale <= 1.001 && _pan == Offset.zero)
+                                            ? Matrix4.identity()
+                                            : (Matrix4.identity()
+                                              ..translateByDouble(_pan.dx, _pan.dy, 0.0, 1.0)
+                                              ..scaleByDouble(_scale, _scale, 1.0, 1.0)),
+                                        child: _buildHorizontalReader(preset, viewport),
                                       ),
                               ),
                             ),
@@ -1417,21 +1724,43 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   Widget _buildVerticalReader(AppThemePreset preset, Size viewport) {
+    final scaledW = viewport.width * _scale;
+    final gapH = _pageGapPx * _scale;
+
     return ListView.builder(
+      key: _verticalListKey,
       controller: _verticalController,
-      physics: (_eraserMode || _isZoomed || _activePointers.length >= 2)
+      // Stay smoothly scrollable across ALL pages even while zoomed!
+      // Only lock during active 2-finger pinch or eraser drawing.
+      physics: (_eraserMode || _activePointers.length >= 2)
           ? const NeverScrollableScrollPhysics()
           : const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
       itemCount: _pageIds.length,
       itemBuilder: (context, index) {
         unawaited(_ensurePageLoaded(index));
-        return Padding(
-          padding: EdgeInsets.only(bottom: _pageGapPx),
-          child: _buildPageCanvas(
-            index,
-            preset,
-            viewport: viewport,
-            fitWidth: true,
+        final pageH = _estimatedHeightForPage(index, viewport.width) * _scale;
+        final pageCanvas = _buildPageCanvas(
+          index,
+          preset,
+          viewport: Size(scaledW, viewport.height),
+          fitWidth: true,
+        );
+
+        return SizedBox(
+          height: pageH + gapH,
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: Transform.translate(
+              offset: Offset(_pan.dx, 0),
+              child: OverflowBox(
+                minWidth: scaledW,
+                maxWidth: scaledW,
+                minHeight: pageH,
+                maxHeight: pageH,
+                alignment: Alignment.topCenter,
+                child: pageCanvas,
+              ),
+            ),
           ),
         );
       },
@@ -1712,9 +2041,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                 icon: Icons.auto_awesome_rounded,
                 label: 'ترجمه',
                 accent: true,
-                onTap: _isProcessing
-                    ? null
-                    : () => _scanAndTranslateChapter(retryFailedOnly: false),
+                onTap: _isProcessing ? null : _showTranslateScopeSheet,
               ),
               _CompactAction(
                 preset: preset,
@@ -1850,3 +2177,81 @@ class _ErrorView extends StatelessWidget {
     );
   }
 }
+
+class _TranslateScopeTile extends StatelessWidget {
+  const _TranslateScopeTile({
+    required this.preset,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+    this.highlighted = false,
+  });
+
+  final AppThemePreset preset;
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  final bool highlighted;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: highlighted ? preset.primaryContainer : preset.surface,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: highlighted ? preset.primary : preset.border,
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                icon,
+                size: 22,
+                color: highlighted ? preset.primary : preset.textPrimary,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: preset.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: preset.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_left_rounded,
+                size: 20,
+                color: preset.textSecondary,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
