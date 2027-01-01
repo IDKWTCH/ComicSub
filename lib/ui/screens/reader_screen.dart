@@ -423,7 +423,11 @@ class _ReaderScreenState extends State<ReaderScreen>
           (i < _pageSizes.length
               ? _pageSizes[i]
               : const _PageSize(1000, 1400));
-      final h = viewportWidth / math.max(0.01, size.aspectRatio);
+      final rawRatio = size.aspectRatio;
+      final safeRatio = (rawRatio.isFinite && rawRatio > 0.01)
+          ? rawRatio
+          : (1000.0 / 1400.0);
+      final h = viewportWidth / safeRatio;
       tops[i] = acc;
       heights[i] = h;
       acc += h + gap;
@@ -1769,14 +1773,22 @@ class _ReaderScreenState extends State<ReaderScreen>
                         final startIdx =
                             _pendingStartPage!.clamp(0, _pageIds.length - 1);
                         _pendingStartPage = null;
-                        final layout = _getVerticalLayout(viewport.width);
-                        final initialCam = _clampVerticalCamera(
-                          1.0,
-                          layout.tops[startIdx],
-                          0.0,
-                          viewport,
-                        );
-                        _cameraNotifier.value = initialCam;
+                        final capturedViewport = viewport;
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (!mounted ||
+                              _readingMode != ReadingMode.verticalScroll ||
+                              _pageIds.isEmpty) {
+                            return;
+                          }
+                          final layout = _getVerticalLayout(capturedViewport.width);
+                          final initialCam = _clampVerticalCamera(
+                            1.0,
+                            layout.tops[startIdx],
+                            0.0,
+                            capturedViewport,
+                          );
+                          _cameraNotifier.value = initialCam;
+                        });
                       }
 
                       return Stack(
@@ -1870,15 +1882,15 @@ class _ReaderScreenState extends State<ReaderScreen>
                             ),
                           ),
 
-                          // Zoom indicator pill (updates via ValueListenableBuilder, zero rebuilds!)
-                          ValueListenableBuilder<_CameraState>(
-                            valueListenable: _cameraNotifier,
-                            builder: (_, cam, _) {
-                              if (!cam.isZoomed) return const SizedBox.shrink();
-                              return Positioned(
-                                top: _showControls ? 74 : 14,
-                                left: 14,
-                                child: GestureDetector(
+                          // Zoom indicator pill (Positioned directly inside Stack!)
+                          Positioned(
+                            top: _showControls ? 74 : 14,
+                            left: 14,
+                            child: ValueListenableBuilder<_CameraState>(
+                              valueListenable: _cameraNotifier,
+                              builder: (_, cam, _) {
+                                if (!cam.isZoomed) return const SizedBox.shrink();
+                                return GestureDetector(
                                   onTap: _resetZoom,
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(
@@ -1899,9 +1911,9 @@ class _ReaderScreenState extends State<ReaderScreen>
                                       ),
                                     ),
                                   ),
-                                ),
-                              );
-                            },
+                                );
+                              },
+                            ),
                           ),
 
                           // Floating glass-dark top bar

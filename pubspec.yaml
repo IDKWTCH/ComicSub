@@ -1,7 +1,7 @@
 name: comicsub
 description: "ComicSub — Privacy-first on-device comic bubble detection, OCR, and Persian auto-typesetting reader."
 publish_to: 'none'
-version: 1.4.1+6
+version: 1.4.2+7
 
 environment:
   sdk: ^3.14.0
